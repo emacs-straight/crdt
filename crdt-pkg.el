@@ -1,2 +1,0 @@
-;; Generated package description from crdt.el  -*- no-byte-compile: t -*-
-(define-package "crdt" "0.3.5.0.20230213.22302" "Collaborative editing using Conflict-free Replicated Data Types" 'nil :commit "3ba890658d657db5d6aaedd5c2a78b6f93a5f139" :authors '(("Qiantan Hong" . "qhong@alum.mit.edu")) :maintainer '("Qiantan Hong" . "qhong@alum.mit.edu") :keywords '("collaboration" "crdt") :url "https://code.librehq.com/qhong/crdt.el")
