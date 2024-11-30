@@ -58,6 +58,8 @@ If the server has provided the permission (this is the default case),
 connected user may also add their buffers to the session via
 =M-x crdt-share-buffer=.
 
+Connection URLs look like =ein://ipaddress:6530=
+
 ** Navigate through sessions
 
 - Sessions :: =M-x crdt-list-sessions= lists all sessions.
@@ -137,30 +139,45 @@ There're various workaround.
   time to establish a connection (sometimes up to half a minute),
   however it gets much faster after the connection is established.
 
-- You can use Teredo to get a public routable IPv6 address.  One free
-  software implementation is Miredo. Get it from your favorite package
-  manager or from [[https://www.remlab.net/miredo/][their website]].
-  A typical usage is (run as root)
-  #+BEGIN_SRC
-# /usr/local/sbin/miredo
-# ifconfig teredo
-  #+END_SRC
-  The =ifconfig= command should print the information of your IPv6
-  address.  Now your traffic go through IPv6, and once you start a
-  =crdt.el= session, your friends should be able to join using the
-  IPv6 address.  For more information, see the user guide on the
-  Miredo website.
 
 - You can use SSH port forwarding if you have a VPS with public IP.
   Example usage:
-  #+BEGIN_SRC 
+  #+BEGIN_SRC
 $ ssh -R EXAMPLE.COM:6530:127.0.0.1:6530 EXAMPLE.COM
   #+END_SRC
   This make your =crdt.el= session on local port =6530= accessible
   from =EXAMPLE.COM:6530=.
-  
+
   Note that you need to set the following =/etc/ssh/sshd_config=
   option on your VPS
-  #+BEGIN_SRC 
+  #+BEGIN_SRC
 GatewayPorts yes
   #+END_SRC
+
+- For other tunneling solutions, see https://github.com/anderspitman/awesome-tunneling
+
+* Service
+=crdt.el= uses emacs' built in =(make-network-process)= to exchange elisp messages between clients, see =crdt--format-message=.
+
+You can see these messages in within emacs with =(setq crdt--log-network-traffic t)= and outside emacs with =nc= or =telnet=.
+#+begin_src bash
+nc localhost 6530 <<< '(hello "0.3.0")'
+#+end_src
+
+Demonstrating =(hello)=, =(get)=, and =(leave)=
+#+begin_src bash
+telnet localhost 6530
+...
+(hello "0.3.0")
+
+  (login 2)(add "testfile.org") ....
+
+(get "testfile.org")
+  (sync "testfile.org" (#("FILE CONTENTS ....
+
+(leave 2)
+#+end_src
+
+** Messages
+
+hello, leave, get, cursor, overlay-move, overlay-remove, overlay-put, return, var, ready

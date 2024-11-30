@@ -69,6 +69,8 @@
   connected user may also add their buffers to the session via `M-x
   crdt-share-buffer'.
 
+  Connection URLs look like `ein://ipaddress:6530'
+
 
 2.4 Navigate through sessions
 ─────────────────────────────
@@ -166,18 +168,6 @@
     half a minute), however it gets much faster after the connection is
     established.
 
-  • You can use Teredo to get a public routable IPv6 address.  One free
-    software implementation is Miredo. Get it from your favorite package
-    manager or from [their website].  A typical usage is (run as root)
-    ┌────
-    │ # /usr/local/sbin/miredo
-    │ # ifconfig teredo
-    └────
-    The `ifconfig' command should print the information of your IPv6
-    address.  Now your traffic go through IPv6, and once you start a
-    `crdt.el' session, your friends should be able to join using the
-    IPv6 address.  For more information, see the user guide on the
-    Miredo website.
 
   • You can use SSH port forwarding if you have a VPS with public IP.
     Example usage:
@@ -193,9 +183,44 @@
     │ GatewayPorts yes
     └────
 
+  • For other tunneling solutions, see
+    <https://github.com/anderspitman/awesome-tunneling>
+
 
 [tuntox] <https://gitlab.com/gjedeer/tuntox>
 
 [Tox] <https://tox.chat>
 
-[their website] <https://www.remlab.net/miredo/>
+
+3 Service
+═════════
+
+  `crdt.el' uses emacs' built in `(make-network-process)' to exchange
+  elisp messages between clients, see `crdt--format-message'.
+
+  You can see these messages in within emacs with `(setq
+  crdt--log-network-traffic t)' and outside emacs with `nc' or `telnet'.
+  ┌────
+  │ nc localhost 6530 <<< '(hello "0.3.0")'
+  └────
+
+  Demonstrating `(hello)', `(get)', and `(leave)'
+  ┌────
+  │ telnet localhost 6530
+  │ ...
+  │ (hello "0.3.0")
+  │ 
+  │   (login 2)(add "testfile.org") ....
+  │ 
+  │ (get "testfile.org")
+  │   (sync "testfile.org" (#("FILE CONTENTS ....
+  │ 
+  │ (leave 2)
+  └────
+
+
+3.1 Messages
+────────────
+
+  hello, leave, get, cursor, overlay-move, overlay-remove, overlay-put,
+  return, var, ready
