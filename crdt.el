@@ -103,9 +103,9 @@ This includes `crdt--with-recover' and `crdt--with-should-not-error'.")
   :type 'boolean)
 
 (defcustom crdt-read-settings-help-string
-  (concat "\\[forms-next-field]:Next Field, \\[forms-prev-field]:Prev Field\n"
-          "\\[forms-next-record]:History Next, \\[forms-prev-record]:History Prev\n"
-          "\\[exit-recursive-edit]:OK, \\[abort-recursive-edit]:Cancel\n")
+  (concat "\\[forms-next-field]: Next Field, \\[forms-prev-field]: Prev Field\n"
+          "\\[forms-next-record]: History Next, \\[forms-prev-record]: History Prev\n"
+          "\\[exit-recursive-edit]: OK, \\[abort-recursive-edit]: Cancel\n")
   "Help string for `crdt-read-settings'."
   :type 'string)
 
@@ -2130,14 +2130,15 @@ to store history (create if not exist).
 SETTINGS-LIST should be a list with elements of the form
  (PROMPT DEFAULT-CONTENT &optional FUNCTION).  FUNCTION, if
 non-nil, is called on the user entered string to get the settings
-value.  Returns a list of settings values correpsonding to
-SETTINGS-LIST."
+value.  When DEFAULT is NIL, the field is marked as disabled with
+a read-only \"--\" value. Returns a list of settings values
+correpsonding to SETTINGS-LIST."
   (with-current-buffer (get-buffer-create buffer-name)
     (let ((enable-local-eval t)
           (data-buffer (get-buffer-create (concat " " buffer-name)))
           (default-content-string
-           (cl-loop for entry in settings-list
-                 concat (cadr entry)
+           (cl-loop for (_ default) in settings-list
+                 concat (or default "")
                  concat "\t")))
       (aset default-content-string (1- (length default-content-string)) ?\n)
       (let ((standard-output (current-buffer)))
@@ -2149,8 +2150,8 @@ SETTINGS-LIST."
                      (substitute-command-keys
                       crdt-read-settings-help-string))
                   ,@(cl-loop for i from 1
-                          for entry in settings-list
-                          nconc (list (car entry) i "\n"))))))
+                          for (prompt default) in settings-list
+                          nconc (list prompt (if default i "--")))))))
       (crdt--call-with-ephemeral-advice
        'forms--help 'ignore
        (lambda ()
@@ -2169,20 +2170,21 @@ SETTINGS-LIST."
               (funcall orig-func file)))
           #'forms-mode)))
       (unwind-protect
-           (progn
-             (use-local-map crdt-read-settings-map)
-             (display-buffer (current-buffer)
-                             '(display-buffer-below-selected
-                               (window-height . fit-window-to-buffer)))
-             (select-window (get-buffer-window (current-buffer)))
-             (forms-last-record)
-             (let ((debug-on-error nil))
-               ;; avoid reaching start/end of history cause recursive edit to abort
-               (recursive-edit))
-             (forms--update)
-             (cl-mapcar (lambda (entry data)
-                          (funcall (or (caddr entry) #'identity) data))
-                        settings-list forms--the-record-list))
+          (progn
+            (setq tab-width 16)
+            (use-local-map crdt-read-settings-map)
+            (display-buffer (current-buffer)
+                            '(display-buffer-below-selected
+                              (window-height . fit-window-to-buffer)))
+            (select-window (get-buffer-window (current-buffer)))
+            (forms-last-record)
+            (let ((debug-on-error nil))
+              ;; avoid reaching start/end of history cause recursive edit to abort
+              (recursive-edit))
+            (forms--update)
+            (cl-mapcar (lambda (entry data)
+                         (funcall (or (caddr entry) #'identity) data))
+                       settings-list forms--the-record-list))
         (kill-buffer (current-buffer))
         (unless (< (length (window-list)) 2)
           (delete-window (get-buffer-window (current-buffer))))))))
@@ -2270,11 +2272,11 @@ Create a new one if such a CRDT session doesn't exist."
                 (crdt-read-settings
                  (format "*Settings for new CRDT session*")
                  `(("Port: " "6530" ,(crdt--settings-make-ensure-type 'numberp))
-                   ("Secure Port: " ,(if crdt-use-stunnel "6540" "--")
-                                    ,(when crdt-use-stunnel (crdt--settings-make-ensure-type 'numberp)))
-                   ("Password: " "")
-                   ("Display Name: " ,crdt-default-name)
-                   ("Command Functions: "
+                   ("\t    Secure Port: " ,(and crdt-use-stunnel "6540")
+                    ,(when crdt-use-stunnel (crdt--settings-make-ensure-type 'numberp)))
+                   ("\nPassword: " "")
+                   ("\nDisplay Name: " ,crdt-default-name)
+                   ("\nCommand Functions: "
                     ,(prin1-to-string crdt-default-session-permissions)
                     ,(crdt--settings-make-ensure-type 'listp)))))))))
 
@@ -2526,7 +2528,7 @@ Join with DISPLAY-NAME."
                            ("ein" (setf (url-portspec parsed-url) 6530))
                            ("tuntox" (setf (url-portspec parsed-url) 6530))))
                        parsed-url)))
-      ("Display Name: " ,crdt-default-name ,(crdt--settings-make-ensure-nonempty crdt-default-name)))))
+      ("\nDisplay Name: " ,crdt-default-name ,(crdt--settings-make-ensure-nonempty crdt-default-name)))))
   (unless (url-p url)
     (when (eq (length url) 0)
       (error "Please input a valid URL"))

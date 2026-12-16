@@ -1,2 +1,2 @@
-;; Generated package description from crdt.el  -*- no-byte-compile: t -*-
-(define-package "crdt" "0.3.5.0.20241129.104719" "Collaborative editing using Conflict-free Replicated Data Types" 'nil :commit "d9ea57d41db2aa25773bfdd1c12ee8b51b92e61f" :authors '(("Qiantan Hong" . "qhong@alum.mit.edu")) :maintainer '("Qiantan Hong" . "qhong@alum.mit.edu") :keywords '("collaboration" "crdt") :url "https://code.librehq.com/qhong/crdt.el")
+;; Generated package description from crdt.el  -*- no-byte-compile: t; lexical-binding:t -*-
+(define-package "crdt" "0.3.5.0.20261214.9" "Collaborative editing using Conflict-free Replicated Data Types" 'nil :commit "78c0ef9454e0a5a892dbc076da8478ec995cfef5" :authors '(("Qiantan Hong" . "qhong@alum.mit.edu")) :maintainer '("Qiantan Hong" . "qhong@alum.mit.edu") :keywords '("collaboration" "crdt") :url "https://code.librehq.com/qhong/crdt.el")
