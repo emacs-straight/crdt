@@ -59,7 +59,8 @@ connected user may also add their buffers to the session via
 
 Connection URLs look like =ein://ipaddress:6530=. Note if you want to
 connect to a TLS port (for servers configured according to [[Fancy
-Stuff]]), the URLs instead look like =eins://ipaddress:6540=.
+Stuff]]), the URLs instead look like =eins://ipaddress:6540=. If the
+server uses default port settings, =ipaddress= just works.
 
 ** Navigate through sessions
 
@@ -131,6 +132,10 @@ session.  To do so, press ~k~ or ~d~ on an entry in the user list
   generate self-signed certificate), then set =crdt-use-stunnel= to
   =t=. The secure port field when starting sessions (=M-x
   crdt-share-buffer=) can then be used to specify a TLS port.
+
+  For clients, customize =crdt-default-tls= to =t= to attempt TLS
+  connection by default. If TLS connection fails, we automatically fallback
+  to plain text connection.
 
 
 ** What if we don't have a public IP?
