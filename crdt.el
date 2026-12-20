@@ -6,7 +6,7 @@
 ;; Maintainer: Qiantan Hong <qhong@alum.mit.edu>
 ;; URL: https://code.librehq.com/qhong/crdt.el
 ;; Keywords: collaboration crdt
-;; Version: 0.3.6
+;; Version: 0.3.7
 
 ;; This file is part of GNU Emacs.
 
@@ -38,7 +38,7 @@
 (require 'nadvice)
 (require 'gnutls)
 
-(defconst crdt-version "0.3.6")
+(defconst crdt-version "0.3.7")
 (defconst crdt-protocol-version "0.3.0")
 
 (defun crdt-version (&optional message)
@@ -1874,7 +1874,8 @@ CRDT--PROCESS should be bound to The network process for the client connection."
   (crdt--with-buffer-name buffer-name
     (crdt--with-recover
       (crdt--without-pending-input
-        (crdt--remote-insert crdt-id user-id position-hint content))))
+        (let ((inhibit-read-only t))
+          (crdt--remote-insert crdt-id user-id position-hint content)))))
   (crdt--broadcast-maybe crdt--message-string (crdt--client-id)))
 
 (define-crdt-message-handler delete (buffer-name _user-id position-hint . id-pairs)
@@ -1882,7 +1883,8 @@ CRDT--PROCESS should be bound to The network process for the client connection."
   (crdt--with-buffer-name buffer-name
     (crdt--with-recover
       (crdt--without-pending-input
-        (crdt--remote-delete position-hint id-pairs))))
+        (let ((inhibit-read-only t))
+          (crdt--remote-delete position-hint id-pairs)))))
   (crdt--broadcast-maybe crdt--message-string (crdt--client-id)))
 
 (define-crdt-message-handler cursor
@@ -2315,7 +2317,7 @@ Create a new one if such a CRDT session doesn't exist."
                     ,(when crdt-use-stunnel (crdt--settings-make-ensure-type 'numberp)))
                    ("\nPassword: " "")
                    ("\nDisplay Name: " ,crdt-default-name)
-                   ("\nCommand Functions: "
+                   ("\nPermissions: "
                     ,(prin1-to-string crdt-default-session-permissions)
                     ,(crdt--settings-make-ensure-type 'listp)))))))))
 

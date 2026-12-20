@@ -1,0 +1,7 @@
+* Version 0.3.6-0.3.7
+Fixed synchronization bugs:
+- inconsistent coding system (such as between linux/mac)
+- input method key composition causes shuffled characters
+- read-only buffer causes synchronization error
+
+Advertise TLS support in README.
