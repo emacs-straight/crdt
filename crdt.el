@@ -1384,7 +1384,7 @@ Mark the insertion as authored by USER-ID."
       (insert (propertize content 'crdt-author user-id))
       (setq end (point))
       (when crdt-visualize-author-mode
-        (crdt--visualize-author-1 beg end (crdt--id-site id)))
+        (crdt--visualize-author-1 beg end user-id))
       ;; work around for input method overlays
       (cl-loop for ov in (overlays-at beg)
             do (unless (or (overlay-get ov 'crdt-meta)
