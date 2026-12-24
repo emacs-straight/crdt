@@ -6,7 +6,7 @@
 ;; Maintainer: Qiantan Hong <qhong@alum.mit.edu>
 ;; URL: https://code.librehq.com/qhong/crdt.el
 ;; Keywords: collaboration crdt
-;; Version: 0.3.7
+;; Version: 0.3.8
 
 ;; This file is part of GNU Emacs.
 
@@ -38,7 +38,7 @@
 (require 'nadvice)
 (require 'gnutls)
 
-(defconst crdt-version "0.3.7")
+(defconst crdt-version "0.3.8")
 (defconst crdt-protocol-version "0.3.0")
 
 (defun crdt-version (&optional message)
@@ -66,7 +66,8 @@
 
 (defvar crdt--inhibit-recover nil
   "Debug switch to disable error recovery mechanism.
-This includes `crdt--with-recover' and `crdt--with-should-not-error'.")
+This includes `crdt--with-recover', `crdt--with-should-not-error',
+and major mode change in `ready' message handler.")
 
 (defcustom crdt-tuntox-executable "tuntox"
   "Path to the tuntox binary."
@@ -513,12 +514,13 @@ Also set CRDT--PSEUDO-CURSOR-TABLE to NIL."
           (setq crdt--pseudo-cursor-table (make-hash-table)))
         (unless crdt--overlay-table
           (setq crdt--overlay-table (make-hash-table :test 'equal)))
-        (setq crdt--site-id-list (list 0 crdt--max-value))
+        (unless crdt--site-id-list ; keep it when major mode changes
+          (setq crdt--site-id-list (list 0 crdt--max-value)))
         (crdt--install-hooks))
     (crdt--uninstall-hooks)
     (crdt--clear-pseudo-cursor-table)
     (setq crdt--overlay-table nil crdt--site-id-list nil
-          crdt--buffer-network-name nil)))
+          crdt--site-id-use-list nil crdt--buffer-network-name nil)))
 
 (defun crdt--clone-buffer-hook ()
   (crdt-mode -1))
@@ -1438,23 +1440,28 @@ Start the search for those ID-ITEMs around POSITION-HINT."
   (save-excursion
     (dolist (id-item id-items)
       (cl-destructuring-bind (length id) id-item
-        (while (> length 0)
+        (let* ((base-length (- (string-bytes id) 2))
+               (end-offset (+ (crdt--id-offset id) length))
+               (last-id (crdt--id-replace-offset id (1- end-offset))))
           (goto-char (crdt--find-id id position-hint t))
-          (let* ((end-of-block (next-single-property-change (point) 'crdt-id nil (point-max)))
-                 (block-length (- end-of-block (point))))
-            (cl-case (cl-signum (- length block-length))
-              ((1) (delete-char block-length)
-               (cl-decf length block-length)
-               (crdt--set-id-offset id (+ (crdt--id-offset id) block-length)))
-              ((0) (delete-char length)
-               (setq length 0))
-              ((-1)
-               (let* ((starting-id (crdt--get-starting-id (point)))
-                      (eob (crdt--end-of-block-p (point)))
-                      (left-offset (crdt--get-id-offset starting-id (point))))
-                 (delete-char length)
-                 (crdt--set-id (point) (crdt--id-replace-offset starting-id (+ left-offset length)) eob))
-               (setq length 0)))))
+          (while (not (or (eobp) (string< last-id (crdt--get-id (point)))))
+            (let* ((end-of-block (next-single-property-change (point) 'crdt-id nil (point-max)))
+                   (block-length (- end-of-block (point)))
+                   (starting-id (crdt--get-starting-id (point)))
+                   (eob (crdt--end-of-block-p (point)))
+                   (left-offset (crdt--get-id-offset starting-id (point)))
+                   (length (- end-offset left-offset)))
+              (if (not (and (eq (string-bytes starting-id) (string-bytes id))
+                            (eq t (compare-strings starting-id 0 base-length
+                                                   id 0 base-length))))
+                  (goto-char end-of-block) ; skip text inserted by others
+                (when (and (not (bobp))
+                           (eq starting-id (crdt--get-starting-id (1- (point)))))
+                  (rplacd (crdt--get-crdt-id-pair (1- (point))) nil)) ; clear end-of-block flag
+                (if (>= length block-length)
+                    (delete-char block-length)
+                  (delete-char length)
+                  (crdt--set-id (point) (crdt--id-replace-offset starting-id end-offset) eob))))))
         ;; (crdt--verify-buffer)
         ))))
 
@@ -1510,13 +1517,16 @@ update the CRDT-ID for any newly inserted text, and send message to other peers 
                   (crdt--crdt-id-assimilate (crdt--changed-string beg length) beg)
                 (widen)
                 (with-silent-modifications
-                  (unless (= length 0)
-                    (crdt--broadcast-maybe
-                     (crdt--format-message (crdt--local-delete beg end length))))
-                  (unless (= beg end)
-                    (dolist (message (crdt--local-insert beg end))
-                      (crdt--broadcast-maybe
-                       (crdt--format-message message))))))))
+                  ;; compute messages then send in one batch, otherwise we
+                  ;; have race condition if send blocks, and more remote edits
+                  ;; arrive, changing buffer content under our nose
+                  (dolist (message
+                           (append
+                            (unless (= length 0)
+                              (list (crdt--local-delete beg end length)))
+                            (unless (= beg end)
+                              (crdt--local-insert beg end))))
+                    (crdt--broadcast-maybe (crdt--format-message message)))))))
           ;; see if region stuff changed
           (let ((cursor-message (crdt--local-cursor)))
             (when cursor-message
@@ -1718,7 +1728,8 @@ process, send MESSAGE-STRING to server when WITHOUT is non-nil."
         (when (and (eq (process-status client) 'open)
                    (not (eq (process-get client 'client-id) without)))
           (crdt--log-send-network-traffic message-string)
-          (process-send-string client message-string)
+          (condition-case err (process-send-string client message-string)
+            (error (message "Failed to send to %s: %s" client (error-message-string err))))
           ;; (run-at-time 1 nil #'process-send-string client message-string)
           ;; ^ quick dirty way to simulate network latency, for debugging
           ))
@@ -1758,7 +1769,7 @@ when we need to broadcast it.")
           (apply handler (cdr message))
         (message "Unrecognized message %S from %s:%s."
                  message (process-contact crdt--process :host) (process-contact crdt--process :service))
-        (signal 'crdt-unrecognized-message nil)))))
+        (signal 'crdt-unrecognized-message message)))))
 
 (defsubst crdt-process-message-1 (message)
   (crdt-process-message message (crdt--format-message message)))
@@ -1927,13 +1938,17 @@ CRDT--PROCESS should be bound to The network process for the client connection."
     (unless (fboundp mode)
       (when (get mode 'crdt-autoload)
         (require (get mode 'crdt-autoload) nil t)))
-    (if (fboundp mode)
-        (unless (eq major-mode mode)
-          (if (not (string-match-p "-mode$" (symbol-name mode))) ; An ad-hoc security check...
-              (warn "Remote session uses mode %s, but I refuse to turn it on because it doesn't look like a mode." mode)
-            (funcall mode)
-            (crdt-mode)))
-      (warn "Remote session uses mode %s, but not available locally." mode))
+    (cond ((eq major-mode mode) nil)
+          ((not (string-match-p "-mode$" (symbol-name mode))) ; An ad-hoc security check...
+           (warn "Remote session uses mode %s, but I refuse to turn it on because it doesn't look like a mode." mode))
+          ((fboundp mode)
+           (if crdt--inhibit-recover
+               (funcall mode)
+             (condition-case c (funcall mode)
+               ((error quit)
+                (warn "Remote session uses mode %s but it fails to turn on: %s" mode c)))))
+          (t (warn "Remote session uses mode %s, but not available locally." mode)))
+    (unless crdt-mode (crdt-mode))
     (unless (crdt--server-p)
       (when (gethash 'crdt-get-write-access (crdt--session-remote-fcap-table crdt--session))
         (read-only-mode -1))
@@ -2005,13 +2020,15 @@ CRDT--PROCESS should be bound to The network process for the client connection."
 (define-crdt-message-handler challenge (hash)
   (unless (crdt--server-p)             ; server shouldn't receive this
     (message nil)
-    (let ((password (read-passwd
-                     (format "Password for %s:%s: "
-                             (process-contact (crdt--session-network-process crdt--session) :host)
-                             (process-contact (crdt--session-network-process crdt--session) :service)))))
-      (crdt--broadcast-maybe (crdt--format-message
-                              `(hello ,crdt-protocol-version
-                                      ,(gnutls-hash-mac 'SHA1 password hash)))))))
+    (condition-case nil
+        (let ((password (read-passwd
+                         (format "Password for %s:%s: "
+                                 (process-contact (crdt--session-network-process crdt--session) :host)
+                                 (process-contact (crdt--session-network-process crdt--session) :service)))))
+          (crdt--broadcast-maybe (crdt--format-message
+                                  `(hello ,crdt-protocol-version
+                                          ,(gnutls-hash-mac 'SHA1 password hash)))))
+      (quit (crdt-disconnect)))))
 
 (define-crdt-message-handler contact (user-id slot value)
   (when (and (crdt--server-p) (not (= user-id (crdt--client-id))))
@@ -2059,15 +2076,15 @@ Handle received STRING from PROCESS."
       (insert string)
       (set-marker (process-mark process) (point))
       (goto-char (point-min))
-      (let (message string start (crdt--process process))
-        (while (setq start (point)
-                     message (ignore-errors (read (current-buffer))))
-          (when crdt--log-network-traffic
-            (print message))
-          (setq string (buffer-substring-no-properties start (point)))
-          (delete-region (point-min) (point))
-          (goto-char (point-min))
-          (condition-case err
+      (condition-case err
+          (while (buffer-live-p (process-buffer process))
+            (let ((crdt--process process)
+                  (message (read (current-buffer)))
+                  (string (buffer-substring-no-properties (point-min) (point))))
+              (when crdt--log-network-traffic
+                (print message))
+              (delete-region (point-min) (point))
+              (goto-char (point-min))
               (if (or (not (crdt--server-p)) (process-get process 'authenticated))
                   (let ((crdt--inhibit-update t))
                     (crdt-process-message message string))
@@ -2086,13 +2103,16 @@ Handle received STRING from PROCESS."
                   (let ((challenge (crdt--generate-challenge)))
                     (process-put process 'challenge
                                  (gnutls-hash-mac 'SHA1 (substring (process-get process 'password)) challenge))
-                    (process-send-string process (crdt--format-message `(challenge ,challenge))))))
-            ((crdt-unrecognized-message invalid-read-syntax)
-             (warn "%s error when processing message %s from %s:%s, disconnecting." err message
-                      (process-contact process :host) (process-contact process :service))
-             (if (crdt--server-p)
-                 (delete-process process)
-               (crdt--stop-session crdt--session)))))))))
+                    (process-send-string process (crdt--format-message `(challenge ,challenge))))))))
+        (end-of-file nil)
+        ((crdt-unrecognized-message invalid-read-syntax)
+         ;; ignore `invalid-read-syntax' caused by valid but incomplete message
+         (unless (and (eq (car err) 'invalid-read-syntax) (eobp))
+           (warn "Error when processing message from %s:%s, disconnecting: %s"
+                 (process-contact process :host) (process-contact process :service) err)
+           (if (crdt--server-p)
+               (delete-process process)
+             (crdt--stop-session crdt--session))))))))
 
 (defun crdt--server-process-sentinel (client _message)
   (let ((crdt--session (process-get client 'crdt-session)))
@@ -2851,7 +2871,7 @@ Join with DISPLAY-NAME."
                     ((mark) (process 'buffer)
                      (collect entry (list (crdt--get-id (mark)) (mark))))
                     ((mark-active transient-mark-mode last-command-event)
-                     (collect entry (list (crdt--readable-encode (symbol-value entry))) result)))))
+                     (collect entry (list (crdt--readable-encode (symbol-value entry))))))))
       (mapc #'process states))
     (nreverse result)))
 
@@ -2928,7 +2948,8 @@ Join with DISPLAY-NAME."
                                   (setq state-list (crdt--assemble-state-list (crdt-local-fcap-out-states fcap) saved-session)))))))
                       (list nil 'crdt-invalid-fcap fcap-symbol))
                   (list nil 'crdt-invalid-fcap fcap-symbol)))
-            (error (list nil (car err) (crdt--readable-encode (cdr err))))))
+            ((error quit)
+             (list nil (car err) (crdt--readable-encode (cdr err))))))
          (msg (crdt--format-message
                `(return ,user-id ,logical-clock
                         ,state-list ,@(crdt--readable-encode return-message)))))
@@ -3022,8 +3043,8 @@ command is available and CRDT-OVERRIDE-COMMAND is non-nil."
 
 (define-crdt-message-handler var (buffer-name variable-symbol . args)
   (crdt--with-buffer-name buffer-name
-    (funcall (cdr (get variable-symbol 'crdt-variable-scheme))
-             variable-symbol args)))
+    (let ((scheme (get variable-symbol 'crdt-variable-scheme)))
+      (when scheme (funcall (cdr scheme) variable-symbol args)))))
 
 ;; Tree diff
 ;; We use it to provide an incremental variable sender/receiver for general Lisp data structure.

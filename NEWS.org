@@ -1,3 +1,7 @@
+* Version 0.3.8
+- fix synchronization bugs
+- more robust against various error and ill-formed messages
+
 * Version 0.3.6-0.3.7
 Fixed synchronization bugs:
 - inconsistent coding system (such as between linux/mac)
