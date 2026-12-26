@@ -129,6 +129,9 @@ Every message takes the form =(type . body)=
         start-position-hint start-crdt-id
         end-position-hint end-crdt-id)
       #+END_SRC
+      If =front-advance= is =t=, =""= as =start-crdt-id= means =(point-max)=; otherwise =""=
+      as =start-crdt-id= means =(point-min)=. =rear-advance= and =end-crdt-id= is
+      similar.
 
     + overlay-move ::
       body takes the form

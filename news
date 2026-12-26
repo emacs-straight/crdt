@@ -1,11 +1,54 @@
-1 Version 0.3.8
+1 Version 0.3.9
+═══════════════
+
+  Fix text synchronization bugs:
+  • many users typing at same position
+  • commands that call before/after-change-functions in non-balancing
+    pairs
+  • temporary buffers that steal our buffer local variables (Org does
+    this)
+  • race condition when network filter run in unexpected places
+  • when major mode hook changes text
+  • when command runs in a buffer in the middle of synchronization
+  • some more interference with input method
+  • workaround non-ASCII text corruption over TLS connection
+
+  Fix overlay synchronization bugs.
+  • `crdt-visualize-author-mode' stay on after major mode change
+
+  Opening large buffers is much faster.
+
+  Fix connection hangs:
+  • disconnect when opening buffer
+  • disconnect in the middle of a remote command
+
+  Follow user improvements:
+  • fix message flood when two users follow each other
+  • fix error when followed user visit a non-shared buffer
+  • `crdt-goto-next/prev-user' return to the correct buffer when cycle
+    back to oneself
+  • `crdt-follow-user' now goes to them immediately instead of waiting
+    till next move
+  • follow user no longer takes you out of minibuffer
+  • `C-g' now stops following
+
+  Keep selected item when session, buffer and user menus are refreshed.
+
+  New shared buffer has point set to beginning instead of end (matching
+  how Emacs normally opens file). Keep window point after a buffer is
+  resynchronized.
+
+  Various other bug fixes.
+
+
+2 Version 0.3.8
 ═══════════════
 
   • fix synchronization bugs
   • more robust against various error and ill-formed messages
 
 
-2 Version 0.3.6-0.3.7
+3 Version 0.3.6-0.3.7
 ═════════════════════
 
   Fixed synchronization bugs:

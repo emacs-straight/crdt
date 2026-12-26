@@ -6,7 +6,8 @@
 ;; Maintainer: Qiantan Hong <qhong@alum.mit.edu>
 ;; URL: https://code.librehq.com/qhong/crdt.el
 ;; Keywords: collaboration crdt
-;; Version: 0.3.8
+;; Version: 0.3.9
+;; Package-Requires: ((emacs "27.1"))
 
 ;; This file is part of GNU Emacs.
 
@@ -38,7 +39,7 @@
 (require 'nadvice)
 (require 'gnutls)
 
-(defconst crdt-version "0.3.8")
+(defconst crdt-version "0.3.9")
 (defconst crdt-protocol-version "0.3.0")
 
 (defun crdt-version (&optional message)
@@ -118,7 +119,7 @@ and major mode change in `ready' message handler.")
     crdt-xref-fcaps)
   "A list that describes default policies for public session-scoped functions.
 See `crdt-new-session'.'"
-  :type '(list (or function symbol)))
+  :type '(repeat (choice function symbol)))
 
 (defcustom crdt-override-command t
   "Override local commands with corresponding remote commands when available."
@@ -171,10 +172,17 @@ this option enabled."
                         (cl-some (lambda (ov)
                                    (and (eq (overlay-get ov 'category) 'crdt-pseudo-cursor)
                                         (overlay-get ov 'before-string)))
-                                 (overlays-in (point-max) (point-max))))
+                                 (remq ov (overlays-in (point-max) (point-max)))))
               (propertize " " 'face (overlay-get ov 'face))))))
     (move-overlay ov pos end)
     (overlay-put ov 'before-string display-string)))
+
+(defun crdt--refresh-cursors-at-end ()
+  "Make sure one of the pseudo cursors at the end of buffer is visible."
+  (mapc (lambda (ov)
+          (when (eq (overlay-get ov 'category) 'crdt-pseudo-cursor)
+            (crdt--move-cursor ov (point-max))))
+        (overlays-in (point-max) (point-max))))
 
 (defun crdt--move-region (ov pos mark)
   "Move pseudo marked region overlay OV to mark between POS and MARK."
@@ -374,6 +382,7 @@ Must be used inside CRDT--WITH-INSERTION-INFORMATION."
   follow-user-id
   my-location-marker ; used to store my location temporarily when crdt-goto-{next,prev}-user
   permissions
+  (return-message-table (make-hash-table))
   (local-fcap-table (make-hash-table))
   (remote-fcap-table (make-hash-table)))
 
@@ -425,7 +434,12 @@ Each element is of the form (CURSOR-OVERLAY . REGION-OVERLAY).")
 
 (crdt--defvar-permanent-local crdt--buffer-network-name)
 
-(crdt--defvar-permanent-local crdt--buffer-sync-callback)
+(crdt--defvar-permanent-local crdt--buffer-sync-callback nil
+  "Function (continuation) to run after buffer synchronization is completed.
+This also functions as a flag -- any non-nil value indicates
+ongoing synchronization.  When there's an ongoing synchronization
+but nothing need to be done afterwards, one should set this to
+#'ignore.")
 
 (crdt--defvar-permanent-local crdt--buffer-pseudo-process)
 
@@ -457,10 +471,12 @@ adding/removing actively tracked overlays.")
 
 (defvar crdt--remote-call-spawn-user-id nil
   "The User ID where current remote call (if any) is orignally called.")
-(defvar crdt--return-message-table (make-hash-table))
 
 (defsubst crdt--client-id ()
   (process-get crdt--process 'client-id))
+
+(defvar crdt--inhibit-overlay-advices nil)
+(defvar crdt--modifying-overlay-metadata nil)
 
 ;;; crdt-mode
 
@@ -493,21 +509,19 @@ Also set CRDT--PSEUDO-CURSOR-TABLE to NIL."
              crdt--pseudo-cursor-table)
     (setq crdt--pseudo-cursor-table nil)))
 
-(defun crdt--after-change-major-mode ()
-  "Re-enable CRDT-MODE after major mode change."
-  (when (and crdt--session crdt--buffer-network-name
-             (eq (current-buffer)
-                 (gethash crdt--buffer-network-name
-                          (crdt--session-buffer-table crdt--session))))
-    (crdt--broadcast-maybe
-     (crdt--format-message `(ready ,crdt--buffer-network-name ,major-mode)) nil)
-    (crdt-mode)))
-
-(add-hook 'after-change-major-mode-hook #'crdt--after-change-major-mode)
+(defsubst crdt--shared-buffer-p ()
+  "Tell if current buffer is really a shared buffer.
+This detects imposter buffers created by copying our buffer local
+variables (e.g. Org does this)."
+  (and crdt--session crdt--buffer-network-name
+       (eq (current-buffer)
+           (gethash crdt--buffer-network-name
+                    (crdt--session-buffer-table crdt--session)))))
 
 (define-minor-mode crdt-mode
   "Mode for source collaborative buffers."
   :lighter " CRDT"
+  :interactive nil
   (if crdt-mode
       (progn
         (unless crdt--pseudo-cursor-table
@@ -522,12 +536,39 @@ Also set CRDT--PSEUDO-CURSOR-TABLE to NIL."
     (setq crdt--overlay-table nil crdt--site-id-list nil
           crdt--site-id-use-list nil crdt--buffer-network-name nil)))
 
+(defun crdt--change-major-mode-after-body ()
+  "Re-enable CRDT-MODE after major mode change but before mode hooks."
+  (when (crdt--shared-buffer-p) (crdt-mode)))
+
+(defun crdt--after-change-major-mode ()
+  "Notify clients after server major mode change."
+  (when (crdt--shared-buffer-p)
+    (unless crdt-mode (crdt-mode))
+    (crdt--broadcast-maybe
+     (crdt--format-message `(ready ,crdt--buffer-network-name ,major-mode)) nil)))
+
+(add-hook 'change-major-mode-after-body-hook #'crdt--change-major-mode-after-body)
+(add-hook 'after-change-major-mode-hook #'crdt--after-change-major-mode)
+
 (defun crdt--clone-buffer-hook ()
+  ;; don't let the clone share this table with original buffer,
+  ;; otherwise (crdt-mode -1) clear cursors from both buffer
+  (setq crdt--pseudo-cursor-table (make-hash-table))
+  (remove-overlays nil nil 'category 'crdt-pseudo-cursor)
+  (remove-overlays nil nil 'category 'crdt-pseudo-region)
   (crdt-mode -1))
 
 (defvar crdt-mode-map
   (let ((map (make-sparse-keymap)))
     (define-key map (kbd "M-X") #'crdt-M-x)
+    ;; only bound when following a user and region is not active
+    (define-key map (kbd "C-g")
+      `(menu-item "" crdt-stop-follow
+                  :filter ,(lambda (command)
+                             (and crdt--session
+                                  (crdt--session-follow-user-id crdt--session)
+                                  (not (region-active-p))
+                                  command))))
     map))
 
 (or (assq 'crdt-mode minor-mode-map-alist)
@@ -569,6 +610,8 @@ Also set CRDT--PSEUDO-CURSOR-TABLE to NIL."
     (save-restriction
       (widen)
       (remove-overlays (point-min) (point-max) 'category 'crdt-visualize-author))))
+
+(put 'crdt-visualize-author-mode 'permanent-local t)
 
 ;;; Session state utils
 
@@ -614,7 +657,7 @@ NAME is included in the report."
               (current-buffer) err ',name)
         (if (crdt--server-p)
             (crdt-stop-share-buffer)
-          (remhash crdt--buffer-network-name (crdt--session-buffer-table crdt--session))
+          (puthash crdt--buffer-network-name nil (crdt--session-buffer-table crdt--session))
           (crdt--refresh-buffers-maybe)
           (crdt-mode -1))))))
 
@@ -625,7 +668,7 @@ If we are the server, ERR is the error we shall report to client."
   (if (crdt--server-p)
       (progn
         (let ((message (crdt--format-message `(error ,crdt--buffer-network-name ,(car err) ,(crdt--readable-encode (cdr err))))))
-          (process-send-string crdt--process message)))
+          (crdt--send-string crdt--process message)))
     (ding)
     (read-only-mode)
     (message "Synchronization error detected, try recovering...")
@@ -643,17 +686,19 @@ synchronization algorithm."
                (previous-single-property-change (point) 'crdt-id nil (point-min))))
         (end (if (or (eobp) (get-text-property (point) 'crdt-id))
                  (point)
-               (next-single-property-change (point) 'crdt-id nil (point-max)))))
+               (next-single-property-change (point) 'crdt-id nil (point-max))))
+        ;; input methods also often disable change hooks, and we turn them back on
+        (inhibit-modification-hooks nil))
     (if (= beg end)
         (funcall function)
       (let* ((text (buffer-substring beg end))
              (point-offset (- (point) beg))
              (marker (copy-marker beg))
              (overlays
-              (cl-loop for ov in (overlays-in beg end)
+              (cl-loop for ov in (overlays-in beg (min (point-max) (1+ end)))
                        unless (or (overlay-get ov 'crdt-meta)
                                   (memq (overlay-get ov 'category)
-                                        '(crdt-visualize-author crdt-pseudo-cursor))
+                                        '(crdt-visualize-author crdt-pseudo-cursor crdt-pseudo-region))
                                   (< (overlay-start ov) beg)
                                   (> (overlay-end ov) end))
                        collect (list ov (- (overlay-start ov) beg)
@@ -676,8 +721,7 @@ synchronization algorithm."
 (defun crdt--call-with-buffer-name (name function)
   "Find CRDT shared buffer associated with NAME and call FUNCTION in it.
 See `crdt--with-buffer-name'."
-  (let (crdt-buffer)
-    (setq crdt-buffer (gethash name (crdt--session-buffer-table crdt--session)))
+  (let ((crdt-buffer (gethash name (crdt--session-buffer-table crdt--session))))
     (when (and crdt-buffer (buffer-live-p crdt-buffer))
       (with-current-buffer crdt-buffer
         (save-restriction
@@ -704,35 +748,42 @@ after synchronization is completed.
 If SYNC is non-nil, block (but allow process filters to run)
 until synchronization is completed, otherwise run body asynchronously."
   (declare (indent 1) (debug (sexp def-body)))
-  `(let (crdt-buffer)
-     (setq crdt-buffer (gethash ,name (crdt--session-buffer-table crdt--session)))
-     (if (and crdt-buffer (buffer-live-p crdt-buffer))
+  `(let ((crdt-buffer (gethash ,name (crdt--session-buffer-table crdt--session))))
+     (unless (or (and crdt-buffer (buffer-live-p crdt-buffer)) (crdt--server-p))
+       (setq crdt-buffer (generate-new-buffer (format "%s<%s>" ,name (crdt--session-urlstr crdt--session))))
+       (puthash ,name crdt-buffer (crdt--session-buffer-table crdt--session))
+       (let ((session crdt--session))
          (with-current-buffer crdt-buffer
-           ,@body)
-       (unless (crdt--server-p)
-         (setq crdt-buffer (generate-new-buffer (format "%s<%s>" ,name (crdt--session-urlstr crdt--session))))
-         (puthash ,name crdt-buffer (crdt--session-buffer-table crdt--session))
-         (let ((session crdt--session))
-           (with-current-buffer crdt-buffer
-             (setq crdt--buffer-network-name ,name)
-             (setq crdt--session session)
-             (crdt-mode)
-             (crdt--broadcast-maybe (crdt--format-message `(get ,,name)))
-             (let ((crdt--inhibit-update t))
-               (insert "Synchronizing with server...")
-               (read-only-mode))
-             ,(if sync
-                  `(let (sync-complete)
-                     (setq crdt--buffer-sync-callback
-                           (lambda () (setq sync-complete t)))
-                     (while (not sync-complete)
-                       (accept-process-output))
-                     ,@body)
-                  `(setq crdt--buffer-sync-callback
-                         (lambda ()
-                           ,@body)))))))))
+           (setq crdt--buffer-network-name ,name)
+           (setq crdt--session session)
+           (crdt-mode)
+           (setq crdt--buffer-sync-callback #'ignore)
+           (crdt--broadcast-maybe (crdt--format-message `(get ,,name)))
+           (let ((crdt--inhibit-update t))
+             (insert "Synchronizing with server...")
+             (read-only-mode)))))
+     (when (and crdt-buffer (buffer-live-p crdt-buffer))
+       (with-current-buffer crdt-buffer
+         ,@(if sync
+               `((crdt--flush-queue (crdt--session-network-process crdt--session))
+                 (while crdt--buffer-sync-callback
+                   (unless crdt--session
+                     (error "Buffer %s is no longer shared" crdt-buffer))
+                   (accept-process-output))
+                 ,@body)
+             `((let ((body (lambda () ,@body)))
+                 (if crdt--buffer-sync-callback
+                     (add-function :after (local 'crdt--buffer-sync-callback) body)
+                   (funcall body)))))))))
 
 ;;; Session menu
+
+(defun crdt--print-menu ()
+  "Print the menu in current buffer, keeping point at the same entry."
+  (tabulated-list-init-header)
+  (tabulated-list-print t)
+  (dolist (window (get-buffer-window-list nil nil t))
+    (set-window-point window (point))))
 
 (defsubst crdt--get-session-names (server)
   "Get session names for CRDT sessions (from `crdt--session-list').
@@ -751,10 +802,12 @@ Otherwise, return the list of names for client sessions."
 
 (defsubst crdt--completing-read (prompt collection &optional initial-input)
   "Like (completing-read PROMPT COLLECTION nil t INITIAL-INPUT).
-Do better when there are 0 or 1 candidates."
+Do better when there are 0 or 1 candidates.
+Quit if the input is empty."
   (if collection
       (if (cdr collection)
-          (completing-read prompt collection nil t initial-input)
+          (let ((choice (completing-read prompt collection nil t initial-input)))
+            (if (equal choice "") (signal 'quit nil) choice))
         (car collection))
     (signal 'quit "No candidates")))
 
@@ -841,8 +894,7 @@ If DISPLAY-BUFFER is provided, display the output there."
                                               ", ")))
              tabulated-list-entries))
           crdt--session-list)
-    (tabulated-list-init-header)
-    (tabulated-list-print)))
+    (crdt--print-menu)))
 
 (defsubst crdt--refresh-sessions-maybe ()
   "Refresh the session menu buffer, if there's any."
@@ -867,8 +919,7 @@ Directly return the buffer network name under point if in the buffer menu."
            (if (eq major-mode 'crdt-buffer-menu-mode)
                (or (tabulated-list-get-id) (signal 'quit nil))
              crdt--buffer-network-name))
-      (crdt--read-buffer session)
-      (signal 'quit nil)))
+      (crdt--read-buffer session)))
 
 (defun crdt--do-to-buffer (session network-name f)
   "Apply F to buffer with SESSION and NETWORK-NAME."
@@ -888,7 +939,7 @@ Directly return the buffer network name under point if in the buffer menu."
   (interactive
    (let* ((session (crdt--read-session-maybe))
           (buffers (hash-table-keys (crdt--session-buffer-table session))))
-     (list session (completing-read "Choose a buffer: " buffers nil t))))
+     (list session (crdt--completing-read "Choose a buffer: " buffers))))
   (crdt--do-to-buffer session network-name #'switch-to-buffer))
 
 (defvar crdt-buffer-menu-mode-map
@@ -941,12 +992,12 @@ Directly return the buffer network name under point if in the buffer menu."
                                        k (mapconcat #'identity (gethash k tmp-hashtable) ", ")))
                        tabulated-list-entries))
                (crdt--session-buffer-table crdt--session)))
-    (tabulated-list-init-header)
-    (tabulated-list-print)))
+    (crdt--print-menu)))
 
 (defsubst crdt--refresh-buffers-maybe ()
   "Refresh the buffer menu buffer for current session, if there's any."
-  (when (and (crdt--session-buffer-menu-buffer crdt--session) (buffer-live-p (crdt--session-buffer-menu-buffer crdt--session)))
+  (when (and (crdt--session-buffer-menu-buffer crdt--session)
+             (buffer-live-p (crdt--session-buffer-menu-buffer crdt--session)))
     (crdt-refresh-buffers (crdt--session-buffer-menu-buffer crdt--session)))
   (crdt--refresh-sessions-maybe))
 
@@ -969,8 +1020,7 @@ Directly return the user name under point if in the user menu."
   (or (and (eq crdt--session session)
            (eq major-mode 'crdt-user-menu-mode)
            (or (tabulated-list-get-id) (signal 'quit nil)))
-      (crdt--read-user session)
-      (signal 'quit nil)))
+      (crdt--read-user session)))
 
 (defun crdt-goto-user (session user-id)
   "Goto the cursor location of user with USER-ID in SESSION."
@@ -997,7 +1047,9 @@ Directly return the user name under point if in the user menu."
                (buffer-live-p (crdt--session-user-menu-buffer session)))
     (setf (crdt--session-user-menu-buffer session)
           (generate-new-buffer (format "*CRDT Users %s*" (crdt--session-urlstr session))))
-    (crdt--assimilate-session (crdt--session-user-menu-buffer session))))
+    (with-current-buffer (crdt--session-user-menu-buffer session)
+      (setq crdt--session session))
+    (crdt-refresh-users (crdt--session-user-menu-buffer session))))
 
 (defun crdt--cycle-user (&optional prev)
   "Move point in user menu buffer and goto its cursor position.
@@ -1010,8 +1062,12 @@ When moving into/out of ourselves, push/pop a global marker instead."
   (let* ((mark (point-marker))
          (user-id
           (with-current-buffer (crdt--session-user-menu-buffer crdt--session)
-            (when (= (point) (point-max))
-              (forward-line -1))
+            (if (crdt--session-my-location-marker crdt--session)
+                (when (= (point) (point-max))
+                  (forward-line -1))
+              ;; first time, start from ourselves
+              (goto-char (text-property-any (point-min) (point-max) 'tabulated-list-id
+                                            (crdt--session-local-id crdt--session))))
             (when (eq (tabulated-list-get-id) (crdt--session-local-id crdt--session))
               (setf (crdt--session-my-location-marker crdt--session) mark)
               (add-to-history 'global-mark-ring mark global-mark-ring-max t))
@@ -1025,10 +1081,12 @@ When moving into/out of ourselves, push/pop a global marker instead."
             (let ((window (get-buffer-window (current-buffer) t)))
               (when window (set-window-point window (point))))
             (if (eq (tabulated-list-get-id) (crdt--session-local-id crdt--session))
-                (when (crdt--session-my-location-marker crdt--session)
-                  (if (eq (car global-mark-ring) (crdt--session-my-location-marker crdt--session))
-                      (pop-global-mark)
-                    (goto-char (crdt--session-my-location-marker crdt--session)))
+                (let ((marker (crdt--session-my-location-marker crdt--session)))
+                  (when (and marker (marker-buffer marker))
+                    (if (eq (car global-mark-ring) marker)
+                        (pop-global-mark)
+                      (switch-to-buffer (marker-buffer marker))
+                      (goto-char marker)))
                   nil)
               (tabulated-list-get-id)))))
     (when user-id (crdt-goto-user crdt--session user-id))))
@@ -1054,7 +1112,7 @@ Only server can perform this action."
     (if (crdt--server-p)
         (if (eq user-id (crdt--session-local-id crdt--session))
             (error "Suicide is not allowed")
-          (dolist (p (process-list))
+          (dolist (p (crdt--session-network-clients crdt--session))
             (when (eq (process-get p 'client-id) user-id)
               (delete-process p))))
       (message "Only server can disconnect a user."))))
@@ -1076,17 +1134,15 @@ Only server can perform this action."
                                ("Focused Buffer" 30 t)]))
 
 ;;;###autoload
-(defun crdt-list-users (&optional session)
+(cl-defun crdt-list-users (&optional (session crdt--session))
   "Display a list of active users working on a SESSION."
   (interactive (list (crdt--read-session-maybe)))
-  (let ((crdt--session session))
-    (with-current-buffer (current-buffer)
-      (unless crdt--session
-        (error "Not a CRDT shared buffer"))
-      (crdt--session-ensure-user-menu-buffer crdt--session)
-      (let ((display-buffer (crdt--session-user-menu-buffer crdt--session)))
-        (crdt-refresh-users display-buffer)
-        (switch-to-buffer-other-window display-buffer)))))
+  (unless session
+    (error "Not a CRDT shared buffer"))
+  (crdt--session-ensure-user-menu-buffer session)
+  (let ((display-buffer (crdt--session-user-menu-buffer session)))
+    (crdt-refresh-users display-buffer)
+    (switch-to-buffer-other-window display-buffer)))
 
 (defun crdt-refresh-users (display-buffer)
   "Refresh the CRDT user menu in DISPLAY-BUFFER."
@@ -1109,8 +1165,7 @@ Only server can perform this action."
                                          focused-buffer-name))))
                      tabulated-list-entries))
              (crdt--session-contact-table crdt--session))
-    (tabulated-list-init-header)
-    (tabulated-list-print)))
+    (crdt--print-menu)))
 
 (defsubst crdt--refresh-users-maybe ()
   "Refresh the user menu buffer for current session, if there's any.
@@ -1129,12 +1184,15 @@ user menu almost always indicate supposed changes in buffer menu."
         (error "Narcissism is not allowed")
       (if (eq user-id (crdt--session-follow-user-id crdt--session))
           (crdt-stop-follow)
-        (setf (crdt--session-follow-user-id crdt--session) user-id))
+        (setf (crdt--session-follow-user-id crdt--session) user-id)
+        (crdt-goto-user crdt--session user-id))
       (crdt--refresh-users-maybe))))
 
 (defun crdt-stop-follow ()
   "Stop following user if any."
   (interactive)
+  (unless (and crdt--session (crdt--session-follow-user-id crdt--session))
+    (error "Not following any user"))
   (message "Stop following %s."
            (crdt--contact-metadata-name
             (gethash (crdt--session-follow-user-id crdt--session)
@@ -1145,18 +1203,18 @@ user menu almost always indicate supposed changes in buffer menu."
 (defun crdt--kill-buffer-hook ()
   "Kill buffer hook for CRDT shared buffers.
 It informs other peers that the buffer is killed."
-  (when crdt--buffer-network-name
+  (when (crdt--shared-buffer-p)
     (puthash crdt--buffer-network-name nil (crdt--session-buffer-table crdt--session))
-    (crdt--broadcast-maybe (crdt--format-message
-                            `(cursor ,crdt--buffer-network-name
-                                     ,(crdt--session-local-id crdt--session) nil nil nil nil)))
-    (when (eq (crdt--session-focused-buffer-name crdt--session) crdt--buffer-network-name)
+    (if (crdt--server-p)
+        (crdt-stop-share-buffer)
       (crdt--broadcast-maybe (crdt--format-message
-                              `(contact ,(crdt--session-local-id crdt--session) focus nil)))
-      (setf (crdt--session-focused-buffer-name crdt--session) nil))
-    (when (crdt--server-p)
-      (crdt-stop-share-buffer))
-    (crdt--refresh-users-maybe)))
+                              `(cursor ,crdt--buffer-network-name
+                                       ,(crdt--session-local-id crdt--session) nil nil nil nil)))
+      (when (eq (crdt--session-focused-buffer-name crdt--session) crdt--buffer-network-name)
+        (crdt--broadcast-maybe (crdt--format-message
+                                `(contact ,(crdt--session-local-id crdt--session) focus nil)))
+        (setf (crdt--session-focused-buffer-name crdt--session) nil))
+      (crdt--refresh-users-maybe))))
 
 ;;; Capabilities
 
@@ -1294,7 +1352,14 @@ Returns a list of (insert type) messages to be sent."
         (unless (crdt--split-maybe)
 	  (when (and not-begin
                      (eq (crdt--id-site starting-id) crdt--site-id)
-                     (crdt--end-of-block-p left-pos))
+                     (crdt--end-of-block-p left-pos)
+                     ;; don't let this happen: extend the current block makes id
+                     ;; non-monotonic (larger than text to the right)
+                     (or (not not-end)
+                         (string< (crdt--id-replace-offset starting-id
+                                                           (min (+ left-offset (- end beg))
+                                                                (1- crdt--max-value)))
+                                  (crdt--get-starting-id end))))
             ;; merge crdt id block
             (let* ((max-offset crdt--max-value)
                    (merge-end (min end (+ (- max-offset left-offset 1) beg))))
@@ -1328,9 +1393,8 @@ Returns a list of (insert type) messages to be sent."
 (defun crdt--find-id (id pos &optional before)
   "Find the first position *after* ID if BEFORE is NIL or *before* ID otherwise.
 Start the search from POS.
-This function doesn't handle empty string convention in the crdt.el protocol.
-To convert an ID in protocol message to a position in the buffer,
-CRDT--ID-TO-POS is usually more appropriate."
+Empty string ID means the beginning of the buffer if BEFORE is NIL,
+or the end of the buffer otherwise."
   (let* ((left-pos (previous-single-property-change (min (1+ pos) (point-max))
                                                     'crdt-id nil (point-min)))
          (left-id (crdt--get-starting-id left-pos))
@@ -1352,6 +1416,8 @@ CRDT--ID-TO-POS is usually more appropriate."
                       (setq left-pos (previous-single-property-change left-pos 'crdt-id nil (point-min)))
                       (setq left-id (crdt--get-starting-id left-pos)))))
       (cl-block nil
+        (when (equal id "")
+          (cl-return (if before (point-max) (point-min))))
         (while t
           (cond ((<= right-pos (point-min))
                  (cl-return (point-min)))
@@ -1419,19 +1485,29 @@ Mark the insertion as authored by USER-ID."
   "Handle local deletion event and return a message to be sent to other peers.
 The deletion happens between BEG and END, and have LENGTH."
   (let ((outer-end end)
-        (crdt--changed-string (crdt--changed-string beg length)))
-    (crdt--with-insertion-information (beg 0 nil crdt--changed-string nil (length crdt--changed-string))
+        (rest (- (+ beg length) crdt--changed-start))
+        ;; `changed-string' is the part of change captured in *this*
+        ;; `after-change-functions' call. According to (info "(elisp) Change
+        ;; Hooks") one `before-change-functions' may be accompanied by zero or
+        ;; more `after-change-functions' call.
+        (changed-string (crdt--changed-string beg length)))
+    (crdt--with-insertion-information (beg 0 nil changed-string nil length)
       (when (crdt--split-maybe)
 	(let* ((not-end (< outer-end (point-max)))
                (ending-id (when not-end (crdt--get-starting-id outer-end))))
           (when (and not-end (eq starting-id (crdt--get-starting-id outer-end)))
             (crdt--set-id outer-end
-                          (crdt--id-replace-offset ending-id (+ 1 left-offset (length crdt--changed-string))))))))
-    (crdt--with-insertion-information ((length crdt--changed-string) outer-end crdt--changed-string nil 0 nil)
+                          (crdt--id-replace-offset ending-id (+ 1 left-offset length)))))))
+    (crdt--with-insertion-information (length outer-end changed-string nil 0 nil)
       (crdt--split-maybe))
+    ;; the rest may be changed by following `after-change-functions' calls, so
+    ;; give them the correct ID updated by the splits above
+    (when (< rest (length crdt--changed-string))
+      (put-text-property rest (next-single-property-change rest 'crdt-id crdt--changed-string (length crdt--changed-string))
+                         'crdt-id (crdt--get-crdt-id-pair outer-end) crdt--changed-string))
     ;; (crdt--verify-buffer)
     `(delete ,crdt--buffer-network-name ,(crdt--session-local-id crdt--session)
-             ,beg ,@ (crdt--dump-ids 0 (length crdt--changed-string) crdt--changed-string t))))
+             ,beg ,@ (crdt--dump-ids 0 length changed-string t))))
 
 (defun crdt--remote-delete (position-hint id-items)
   "Handle remote deletion message of ID-ITEMS.
@@ -1469,19 +1545,21 @@ Start the search for those ID-ITEMs around POSITION-HINT."
   "Before change hook used by CRDT-MODE.
 Save the content to be changed (between BEG and END) into CRDT--CHANGED-STRING.
 Request a Site ID if we don't have it yet."
-  (unless crdt--inhibit-update
-    (setq crdt--changed-string (crdt--buffer-substring beg end))
-    (crdt--text-property-assimilate nil beg end 0
-                                    'crdt-id crdt--changed-string)
-    (setq crdt--changed-start beg)
-    (unless crdt--site-id
-      (condition-case nil
-          (setq crdt--site-id
-                (crdt-remote-apply (crdt-get-fcap 'crdt-get-write-access) nil))
-        (crdt-invalid-fcap
-         (read-only-mode)
-         (warn "Write access revoked in %s" crdt--buffer-network-name)
-         (signal 'quit nil))))))
+  (cond (crdt--inhibit-update nil)
+        ((not (crdt--shared-buffer-p)) (crdt--clone-buffer-hook))
+        (t
+         (setq crdt--changed-string (crdt--buffer-substring beg end))
+         (crdt--text-property-assimilate nil beg end 0
+                                         'crdt-id crdt--changed-string)
+         (setq crdt--changed-start beg)
+         (unless crdt--site-id
+           (condition-case nil
+               (setq crdt--site-id
+                     (crdt-remote-apply (crdt-get-fcap 'crdt-get-write-access) nil))
+             (crdt-invalid-fcap
+              (read-only-mode)
+              (warn "Write access revoked in %s" crdt--buffer-network-name)
+              (signal 'quit nil)))))))
 
 (defsubst crdt--crdt-id-assimilate (template beg &optional object)
   "Make the CRDT-ID property after BEG in OBJECT the same as TEMPLATE.
@@ -1499,34 +1577,38 @@ update the CRDT-ID for any newly inserted text, and send message to other peers 
     (when (markerp end)
       (setq end (marker-position end)))
     (mapc (lambda (ov)
-            (when (eq (overlay-get ov 'category) 'crdt-pseudo-cursor)
+            (when (and (eq (overlay-get ov 'category) 'crdt-pseudo-cursor)
+                       (= (overlay-start ov) beg))
               (crdt--move-cursor ov beg)))
           (overlays-in beg (min (point-max) (1+ beg))))
     (when (crdt--session-local-id crdt--session)
-      (unless crdt--inhibit-update
+      ;; detect and ignore: (insert "") call after-change-functions without
+      ;; before-change-functions beforehand
+      (unless (or crdt--inhibit-update (= 0 length (- end beg)))
         (let ((crdt--inhibit-update t))
-          ;; we're only interested in text change
-          ;; ignore property only changes
-          ;; todo: track properties in crdt--enabled-text-properties
+          ;; Detect text changes and property changes in
+          ;; `crdt--enabled-text-properties'. Property changes
+          ;; are treated as delete then insert for now.
           (save-excursion
             (save-restriction
               (goto-char beg)
               (if (and (= length (- end beg))
-                       (equal-including-properties (crdt--changed-string beg length)
-                                                   (crdt--buffer-substring beg end)))
+                       (let ((old (crdt--changed-string beg length)))
+                         (remove-text-properties 0 length '(crdt-id nil) old)
+                         (equal-including-properties old (crdt--buffer-substring beg end))))
                   (crdt--crdt-id-assimilate (crdt--changed-string beg length) beg)
                 (widen)
-                (with-silent-modifications
-                  ;; compute messages then send in one batch, otherwise we
-                  ;; have race condition if send blocks, and more remote edits
-                  ;; arrive, changing buffer content under our nose
-                  (dolist (message
+                ;; compute messages then send in one batch, otherwise we
+                ;; have race condition if send blocks, and more remote edits
+                ;; arrive, changing buffer content under our nose
+                (dolist (message
+                         (with-silent-modifications
                            (append
                             (unless (= length 0)
                               (list (crdt--local-delete beg end length)))
                             (unless (= beg end)
-                              (crdt--local-insert beg end))))
-                    (crdt--broadcast-maybe (crdt--format-message message)))))))
+                              (crdt--local-insert beg end)))))
+                  (crdt--broadcast-maybe (crdt--format-message message))))))
           ;; see if region stuff changed
           (let ((cursor-message (crdt--local-cursor)))
             (when cursor-message
@@ -1537,13 +1619,6 @@ update the CRDT-ID for any newly inserted text, and send message to other peers 
           (crdt--send-variables-maybe))))))
 
 ;;; CRDT point/mark synchronization
-
-(defsubst crdt--id-to-pos (id hint)
-  "Convert CRDT-ID ID to a position in current buffer with best effort.
-Start the search around HINT."
-  (if (> (string-bytes id) 0)
-      (crdt--find-id id hint t)
-    (point-max)))
 
 (defun crdt--remote-cursor (user-id point-position-hint point-crdt-id mark-position-hint mark-crdt-id)
   "Handle remote cursor/mark movement message at USER-ID.
@@ -1557,29 +1632,28 @@ If MARK-CRDT-ID is NIL, deactivate the pseudo region overlay."
   (when (and user-id (not (eq user-id (crdt--session-local-id crdt--session))))
     (let ((ov-pair (gethash user-id crdt--pseudo-cursor-table)))
       (if point-crdt-id
-          (let* ((point (crdt--id-to-pos point-crdt-id point-position-hint))
+          (let* ((point (crdt--find-id point-crdt-id point-position-hint t))
                  (mark (if mark-crdt-id
-                           (crdt--id-to-pos mark-crdt-id mark-position-hint)
+                           (crdt--find-id mark-crdt-id mark-position-hint t)
                          point)))
             (unless ov-pair
               (let ((new-cursor (make-overlay 1 1))
                     (new-region (make-overlay 1 1)))
                 (overlay-put new-cursor 'face `(:background ,(crdt--get-cursor-color user-id)))
                 (overlay-put new-cursor 'category 'crdt-pseudo-cursor)
+                (overlay-put new-region 'category 'crdt-pseudo-region)
                 (overlay-put new-region 'face `(:background ,(crdt--get-region-color user-id) :extend t))
                 (setq ov-pair (puthash user-id (cons new-cursor new-region)
                                        crdt--pseudo-cursor-table))))
             (crdt--move-cursor (car ov-pair) point)
             (crdt--move-region (cdr ov-pair) point mark)
             (when (eq user-id (crdt--session-follow-user-id crdt--session))
-              (goto-char point)
-              (let ((cursor-message (crdt--local-cursor)))
-                (when cursor-message
-                  (crdt--broadcast-maybe (crdt--format-message cursor-message))))))
+              (goto-char point)))
         (when ov-pair
           (remhash user-id crdt--pseudo-cursor-table)
           (delete-overlay (car ov-pair))
-          (delete-overlay (cdr ov-pair)))))))
+          (delete-overlay (cdr ov-pair)))))
+    (crdt--refresh-cursors-at-end)))
 
 (cl-defun crdt--local-cursor (&optional (lazy t))
   "Handle local cursor/mark movement event.
@@ -1592,10 +1666,7 @@ Always return a message otherwise."
                  (eq point crdt--last-point)
                  (eq mark crdt--last-mark))
       (when (or (eq point (point-max)) (eq crdt--last-point (point-max)))
-        (mapc (lambda (ov)
-                (when (eq (overlay-get ov 'category) 'crdt-pseudo-cursor)
-                  (crdt--move-cursor ov (point-max))))
-              (overlays-in (point-max) (point-max))))
+        (crdt--refresh-cursors-at-end))
       (setq crdt--last-point point)
       (setq crdt--last-mark mark)
       (save-restriction
@@ -1608,21 +1679,25 @@ Always return a message otherwise."
 Check if focused buffer and cursor/mark position are changed.
 Send message to other peers about any changes."
   (crdt--with-should-not-error crdt--post-command
-    ;; CRDT--BEFORE-CHANGE may have sacrificed itself to interrupt a write attempt
-    ;; add it back to BEFORE-CHANGE-FUNCTIONS
-    (add-to-list 'before-change-functions 'crdt--before-change)
-    (unless (eq crdt--buffer-network-name (crdt--session-focused-buffer-name crdt--session))
-      (crdt--broadcast-maybe
-       (crdt--format-message `(contact ,(crdt--session-local-id crdt--session) focus ,crdt--buffer-network-name)))
-      (setf (crdt--session-focused-buffer-name crdt--session) crdt--buffer-network-name)
-      (crdt--refresh-users-maybe))
-    (let ((cursor-message (crdt--local-cursor)))
-      (when cursor-message
-        (crdt--broadcast-maybe (crdt--format-message cursor-message))))
-    ;; process-mark synchronization is dependent on correct CRDT-ID
-    ;; therefore we must do it after the insert/change stuff is done
-    (crdt--send-process-mark-maybe)
-    (crdt--send-variables-maybe)))
+    (cond
+     ((not (crdt--shared-buffer-p)) (crdt--clone-buffer-hook))
+     (crdt--buffer-sync-callback nil)
+     ((crdt--shared-buffer-p)
+      ;; CRDT--BEFORE-CHANGE may have sacrificed itself to interrupt a write attempt
+      ;; add it back to BEFORE-CHANGE-FUNCTIONS
+      (add-to-list 'before-change-functions 'crdt--before-change)
+      (unless (eq crdt--buffer-network-name (crdt--session-focused-buffer-name crdt--session))
+        (crdt--broadcast-maybe
+         (crdt--format-message `(contact ,(crdt--session-local-id crdt--session) focus ,crdt--buffer-network-name)))
+        (setf (crdt--session-focused-buffer-name crdt--session) crdt--buffer-network-name)
+        (crdt--refresh-users-maybe))
+      (let ((cursor-message (crdt--local-cursor)))
+        (when cursor-message
+          (crdt--broadcast-maybe (crdt--format-message cursor-message))))
+      ;; process-mark synchronization is dependent on correct CRDT-ID
+      ;; therefore we must do it after the insert/change stuff is done
+      (crdt--send-process-mark-maybe)
+      (crdt--send-variables-maybe)))))
 
 ;;; CRDT ID (de)serialization
 
@@ -1716,6 +1791,25 @@ and the behavior is undefined if OBJECT itself contains this symbol."
   (when crdt--log-network-traffic
     (message "Send %s" message-string)))
 
+(defun crdt--flush-queue (process)
+  "Send all queued messages to PROCESS.
+This may block and may run other filters and timers, and should
+only be called outside change hooks or other critical sections."
+  (unwind-protect
+      (let (queue)
+        (while (and (process-live-p process)
+                    (setq queue (cl-shiftf (process-get process 'send-queue) nil)))
+          (process-send-string process (mapconcat #'identity (nreverse queue) ""))))
+    (process-put process 'send-timer nil)))
+
+(defun crdt--send-string (process string)
+  "Queue STRING to be sent to PROCESS.
+This schedules a timer and never blocks."
+  (push string (process-get process 'send-queue))
+  (unless (process-get process 'send-timer)
+    ;; increase timer delay to simulate network latency, for debugging
+    (process-put process 'send-timer (run-at-time 0 nil #'crdt--flush-queue process))))
+
 (cl-defun crdt--broadcast-maybe (message-string &optional (without t))
   "Broadcast or send MESSAGE-STRING.
 If (CRDT--SESSION-NETWORK-PROCESS CRDT--SESSION) is a server
@@ -1728,16 +1822,10 @@ process, send MESSAGE-STRING to server when WITHOUT is non-nil."
         (when (and (eq (process-status client) 'open)
                    (not (eq (process-get client 'client-id) without)))
           (crdt--log-send-network-traffic message-string)
-          (condition-case err (process-send-string client message-string)
-            (error (message "Failed to send to %s: %s" client (error-message-string err))))
-          ;; (run-at-time 1 nil #'process-send-string client message-string)
-          ;; ^ quick dirty way to simulate network latency, for debugging
-          ))
+          (crdt--send-string client message-string)))
     (when without
       (crdt--log-send-network-traffic message-string)
-      (process-send-string (crdt--session-network-process crdt--session) message-string)
-      ;; (run-at-time 1 nil #'process-send-string (crdt--session-network-process crdt--session) message-string)
-      )))
+      (crdt--send-string (crdt--session-network-process crdt--session) message-string))))
 
 (defvar crdt--message-handler-table (make-hash-table)
   "Map CRDT message type to handler function.")
@@ -1783,10 +1871,10 @@ The overlay is FRONT-ADVANCE and REAR-ADVANCE, and lies between BEG and END."
                 ,species ,front-advance ,rear-advance
                 ,beg ,(if front-advance
                           (crdt--get-id beg)
-                        (crdt--get-id (1- beg)))
+                        (or (crdt--get-id (1- beg)) ""))
                 ,end ,(if rear-advance
                           (crdt--get-id end)
-                        (crdt--get-id (1- end)))))
+                        (or (crdt--get-id (1- end)) ""))))
 
 (defsubst crdt--generate-challenge ()
   "Generate a challenge string for authentication."
@@ -1798,12 +1886,11 @@ CRDT--PROCESS should be bound to the network process for the client connection."
   (with-current-buffer buffer
     (save-restriction
       (widen)
-      (process-send-string crdt--process
-                           (crdt--format-message
-                            `(sync
-                              ,crdt--buffer-network-name
-                              ,@ (crdt--dump-ids (point-min) (point-max) nil nil t))))
-      (process-send-string crdt--process (crdt--format-message `(ready ,crdt--buffer-network-name ,major-mode)))
+      (crdt--send-string crdt--process
+                         (crdt--format-message
+                          `(sync
+                            ,crdt--buffer-network-name
+                            ,@ (crdt--dump-ids (point-min) (point-max) nil nil t))))
 
       ;; synchronize cursor
       (maphash (lambda (user-id ov-pair)
@@ -1814,34 +1901,38 @@ CRDT--PROCESS should be bound to the network process for the client connection."
                           (mark (if (eq point region-beg)
                                     (unless (eq point region-end) region-end)
                                   region-beg)))
-                     (process-send-string crdt--process
-                                          (crdt--format-message
-                                           `(cursor ,crdt--buffer-network-name ,user-id
-                                                    ,point ,(crdt--get-id point)
-                                                    ,mark ,(when mark (crdt--get-id mark))))))))
+                     (crdt--send-string crdt--process
+                                        (crdt--format-message
+                                         `(cursor ,crdt--buffer-network-name ,user-id
+                                                  ,point ,(crdt--get-id point)
+                                                  ,mark ,(when mark (crdt--get-id mark))))))))
                crdt--pseudo-cursor-table)
-      (process-send-string crdt--process (crdt--format-message (crdt--local-cursor nil)))
+      (crdt--send-string crdt--process (crdt--format-message (crdt--local-cursor nil)))
 
       ;; synchronize tracked overlay
       (maphash (lambda (k ov)
-                 (let ((meta (overlay-get ov 'crdt-meta)))
-                   (process-send-string
-                    crdt--process
-                    (crdt--format-message (crdt--overlay-add-message
-                                           (car k) (cdr k)
-                                           (crdt--overlay-metadata-species meta)
-                                           (crdt--overlay-metadata-front-advance meta)
-                                           (crdt--overlay-metadata-rear-advance meta)
-                                           (overlay-start ov)
-                                           (overlay-end ov))))
-                   (cl-loop for (prop value) on (crdt--overlay-metadata-plist meta) by #'cddr
-                         do (process-send-string
-                             crdt--process
-                             (crdt--format-message `(overlay-put ,crdt--buffer-network-name
-                                                                 ,(car k) ,(cdr k) ,prop ,value))))))
+                 (when (overlay-buffer ov) ; skip evaporated overlay
+                   (let ((meta (overlay-get ov 'crdt-meta)))
+                     (crdt--send-string
+                      crdt--process
+                      (crdt--format-message (crdt--overlay-add-message
+                                             (car k) (cdr k)
+                                             (crdt--overlay-metadata-species meta)
+                                             (crdt--overlay-metadata-front-advance meta)
+                                             (crdt--overlay-metadata-rear-advance meta)
+                                             (overlay-start ov)
+                                             (overlay-end ov))))
+                     (cl-loop for (prop value) on (crdt--overlay-metadata-plist meta) by #'cddr
+                           do (crdt--send-string
+                               crdt--process
+                               (crdt--format-message
+                                `(overlay-put ,crdt--buffer-network-name
+                                              ,(car k) ,(cdr k)
+                                              ,prop ,(crdt--readable-encode value))))))))
                crdt--overlay-table)
 
       (crdt--send-process-mark-maybe nil)
+      (crdt--send-string crdt--process (crdt--format-message `(ready ,crdt--buffer-network-name ,major-mode)))
       (crdt--send-variables-maybe nil))))
 
 (defun crdt--greet-client ()
@@ -1855,15 +1946,15 @@ CRDT--PROCESS should be bound to The network process for the client connection."
       (unless client-id
         (process-put crdt--process 'client-id (crdt--session-next-user-id crdt--session))
         (setq client-id (crdt--session-next-user-id crdt--session))
-        (process-send-string crdt--process (crdt--format-message
-                                      `(login ,client-id)))
+        (crdt--send-string crdt--process (crdt--format-message
+                                          `(login ,client-id)))
         (cl-incf (crdt--session-next-user-id crdt--session)))
-      (process-send-string crdt--process (crdt--format-message
-                                          `(add ,@(hash-table-keys (crdt--session-buffer-table crdt--session)))))
+      (crdt--send-string crdt--process (crdt--format-message
+                                        `(add ,@(hash-table-keys (crdt--session-buffer-table crdt--session)))))
       ;; synchronize contact
       (maphash (lambda (k v)
                  (dolist (slot '(name focus))
-                   (process-send-string
+                   (crdt--send-string
                     crdt--process
                     (crdt--format-message
                      `(contact ,k ,slot ,(cl-struct-slot-value 'crdt--contact-metadata slot v))))))
@@ -1873,19 +1964,20 @@ CRDT--PROCESS should be bound to The network process for the client connection."
                         (crdt--session-permissions crdt--session)
                         client-id))
         (setq fcap (crdt--intern-fcap fcap))
-        (process-send-string crdt--process
-                             (crdt--format-message
-                              `(fcap ,(crdt-local-fcap-name fcap)
-                                     ,(crdt-local-fcap-nonce fcap)
-                                     ,(crdt-local-fcap-in-states fcap)
-                                     ,(crdt-local-fcap-out-states fcap)
-                                     ,@ (interactive-form (crdt-local-fcap-proxy fcap)))))))))
+        (crdt--send-string crdt--process
+                           (crdt--format-message
+                            `(fcap ,(crdt-local-fcap-name fcap)
+                                   ,(crdt-local-fcap-nonce fcap)
+                                   ,(crdt-local-fcap-in-states fcap)
+                                   ,(crdt-local-fcap-out-states fcap)
+                                   ,@ (interactive-form (crdt-local-fcap-proxy fcap)))))))))
 
 (define-crdt-message-handler insert (buffer-name user-id crdt-id position-hint content)
   (crdt--with-buffer-name buffer-name
     (crdt--with-recover
       (crdt--without-pending-input
-        (let ((inhibit-read-only t))
+        (let ((inhibit-read-only t)
+              (crdt--inhibit-update t))
           (crdt--remote-insert crdt-id user-id position-hint content)))))
   (crdt--broadcast-maybe crdt--message-string (crdt--client-id)))
 
@@ -1894,7 +1986,8 @@ CRDT--PROCESS should be bound to The network process for the client connection."
   (crdt--with-buffer-name buffer-name
     (crdt--with-recover
       (crdt--without-pending-input
-        (let ((inhibit-read-only t))
+        (let ((inhibit-read-only t)
+              (crdt--inhibit-update t))
           (crdt--remote-delete position-hint id-pairs)))))
   (crdt--broadcast-maybe crdt--message-string (crdt--client-id)))
 
@@ -1913,7 +2006,7 @@ CRDT--PROCESS should be bound to The network process for the client connection."
         (with-current-buffer buffer
           (crdt--without-pending-input
             (crdt--sync-buffer-to-client buffer)))
-      (process-send-string crdt--process (crdt--format-message `(remove ,buffer-name))))))
+      (crdt--send-string crdt--process (crdt--format-message `(remove ,buffer-name))))))
 
 (define-crdt-message-handler sync (buffer-name . ids)
   (unless (crdt--server-p)             ; server shouldn't receive this
@@ -1923,14 +2016,23 @@ CRDT--PROCESS should be bound to The network process for the client connection."
         (unless crdt--buffer-sync-callback
           ;; try to get to the same position after sync,
           ;; if crdt--buffer-sync-callback is not set yet
-          (let ((pos (point)))
+          (let ((pos (point))
+                (window-points (mapcar (lambda (window)
+                                         (cons window (window-point window)))
+                                       (get-buffer-window-list nil nil t))))
             (setq crdt--buffer-sync-callback
                   (lambda ()
-                    (goto-char
-                     (max (min pos (point-max))
-                          (point-min)))))))
+                    (goto-char pos)
+                    (dolist (pair window-points)
+                      (when (eq (window-buffer (car pair)) (current-buffer))
+                        (set-window-point (car pair) (cdr pair))))))))
+        (let ((crdt--inhibit-overlay-advices t))
+          (maphash (lambda (_k ov) (delete-overlay ov)) crdt--overlay-table))
+        (clrhash crdt--overlay-table)
         (erase-buffer)
-        (crdt--load-ids ids)))
+        (crdt--load-ids ids)
+        (goto-char (point-min))
+        (when crdt-visualize-author-mode (crdt--visualize-author))))
     (crdt--refresh-buffers-maybe)))
 
 (define-crdt-message-handler ready (buffer-name mode)
@@ -1953,8 +2055,8 @@ CRDT--PROCESS should be bound to The network process for the client connection."
       (when (gethash 'crdt-get-write-access (crdt--session-remote-fcap-table crdt--session))
         (read-only-mode -1))
       (when crdt--buffer-sync-callback
-        (funcall crdt--buffer-sync-callback)
-        (setq crdt--buffer-sync-callback nil)))))
+        (funcall (prog1 crdt--buffer-sync-callback
+                   (setq crdt--buffer-sync-callback nil)))))))
 
 (define-crdt-message-handler error (buffer-name &rest err)
   (unless (crdt--server-p)
@@ -1975,8 +2077,8 @@ CRDT--PROCESS should be bound to The network process for the client connection."
 (define-crdt-message-handler add (&rest buffer-names)
   (dolist (buffer-name buffer-names)
     (unless (gethash buffer-name (crdt--session-buffer-table crdt--session))
-      (puthash buffer-name nil (crdt--session-buffer-table crdt--session)))
-    (crdt--refresh-buffers-maybe)))
+      (puthash buffer-name nil (crdt--session-buffer-table crdt--session))))
+  (crdt--refresh-buffers-maybe))
 
 (define-crdt-message-handler remove (&rest buffer-names)
   (let ((notify-names
@@ -1984,38 +2086,36 @@ CRDT--PROCESS should be bound to The network process for the client connection."
           (lambda (buffer-name)
             (gethash buffer-name (crdt--session-buffer-table crdt--session)))
           buffer-names)))
-    (when notify-names
+    (when (and notify-names (not (crdt--server-p)))
       (warn "Server stopped sharing %s."
             (mapconcat #'identity buffer-names ", "))))
-  (let ((session crdt--session))
-    (dolist (buffer-name buffer-names)
-            (let ((buffer (gethash buffer-name (crdt--session-buffer-table crdt--session))))
-              (remhash buffer-name (crdt--session-buffer-table crdt--session))
-              (when buffer
-                (when (buffer-live-p buffer)
-                  (with-current-buffer buffer
-                    (crdt-mode 0)
-                    (setq-local crdt--session nil))))))
-    (let ((crdt--session session)) ; hack to avoid crdt--session (somehow) get set to nil
-      ;; update focused buffer
-      (maphash (lambda (_k v)
-                 (when (member (crdt--contact-metadata-focus v) buffer-names)
-                   (setf (crdt--contact-metadata-focus v) nil)))
-               (crdt--session-contact-table crdt--session))
-      (crdt--broadcast-maybe crdt--message-string (when crdt--process (crdt--client-id)))
-      (crdt--refresh-users-maybe))))
+  (dolist (buffer-name buffer-names)
+    (let ((buffer (gethash buffer-name (crdt--session-buffer-table crdt--session))))
+      (remhash buffer-name (crdt--session-buffer-table crdt--session))
+      (when (and buffer (buffer-live-p buffer))
+        (with-current-buffer buffer
+          (crdt-mode 0)
+          (setq crdt--session nil)))))
+  ;; update focused buffer
+  (maphash (lambda (_k v)
+             (when (member (crdt--contact-metadata-focus v) buffer-names)
+               (setf (crdt--contact-metadata-focus v) nil)))
+           (crdt--session-contact-table crdt--session))
+  (crdt--broadcast-maybe crdt--message-string nil)
+  (crdt--refresh-users-maybe))
 
 (define-crdt-message-handler login (id)
-  (setf (crdt--session-local-id crdt--session) id)
-  (let ((metadata (gethash nil (crdt--session-contact-table crdt--session))))
-    (when metadata
-      (remhash nil (crdt--session-contact-table crdt--session))
-      (process-send-string
-       crdt--process
-       (crdt--format-message
-        `(contact ,id name ,(crdt--contact-metadata-name metadata))))
-      (puthash id metadata (crdt--session-contact-table crdt--session))))
-  (crdt--refresh-sessions-maybe))
+  (unless (crdt--server-p)              ; server shouldn't receive this
+    (setf (crdt--session-local-id crdt--session) id)
+    (let ((metadata (gethash nil (crdt--session-contact-table crdt--session))))
+      (when metadata
+        (remhash nil (crdt--session-contact-table crdt--session))
+        (crdt--send-string
+         crdt--process
+         (crdt--format-message
+          `(contact ,id name ,(crdt--contact-metadata-name metadata))))
+        (puthash id metadata (crdt--session-contact-table crdt--session))))
+    (crdt--refresh-sessions-maybe)))
 
 (define-crdt-message-handler challenge (hash)
   (unless (crdt--server-p)             ; server shouldn't receive this
@@ -2036,9 +2136,14 @@ CRDT--PROCESS should be bound to The network process for the client connection."
   (cl-symbol-macrolet ((metadata (gethash user-id (crdt--session-contact-table crdt--session))))
     (unless metadata (setf metadata (crdt--make-contact-metadata)))
     (setf (cl-struct-slot-value 'crdt--contact-metadata slot metadata) value))
-  (when (eq user-id (crdt--session-follow-user-id crdt--session))
+  (when (and (eq slot 'focus)
+             value
+             (eq user-id (crdt--session-follow-user-id crdt--session)))
     (crdt--with-buffer-name-pull (value)
-      (switch-to-buffer (current-buffer))
+      (let ((buffer (current-buffer)))
+        ;; don't take the user out of minibuffer
+        (with-selected-window (or (minibuffer-selected-window) (selected-window))
+          (switch-to-buffer buffer)))
       (let ((ov-pair (gethash user-id crdt--pseudo-cursor-table)))
         (when ov-pair (goto-char (overlay-start (car ov-pair)))))))
   (crdt--refresh-users-maybe)
@@ -2057,6 +2162,26 @@ CRDT--PROCESS should be bound to The network process for the client connection."
     (remhash user-id (crdt--session-contact-table crdt--session))
     (crdt--refresh-users-maybe)
     (crdt--broadcast-maybe crdt--message-string (crdt--client-id))))
+
+(defvar-local crdt--parse-state nil
+  "Last seen (POS . PARSE-STATE) in `crdt--network-filter'.")
+
+(defun crdt--message-complete-p ()
+  "Test if there's a complete message at the start of current buffer.
+Signal `invalid-read-syntax' if the text can't be a message."
+  (goto-char (point-min))
+  (skip-chars-forward " \t\r\n")
+  (unless (or (eobp) (eq (char-after) ?\())
+    (signal 'invalid-read-syntax (list "Not a message")))
+  (goto-char (or (car crdt--parse-state) (point-min)))
+  (let ((state (with-syntax-table emacs-lisp-mode-syntax-table
+                 (parse-partial-sexp (point) (point-max) 0 nil (cdr crdt--parse-state)))))
+    (if (and (= (car state) 0) (eq (char-before) ?\)))
+        (progn (setq crdt--parse-state nil)
+               (decode-coding-region (point-min) (point) 'utf-8-unix)
+               (goto-char (point-min)))
+      (setq crdt--parse-state (cons (point) state))
+      nil)))
 
 (defun crdt--network-filter (process string)
   "Network filter function for CRDT network processes.
@@ -2077,7 +2202,8 @@ Handle received STRING from PROCESS."
       (set-marker (process-mark process) (point))
       (goto-char (point-min))
       (condition-case err
-          (while (buffer-live-p (process-buffer process))
+          (while (and (buffer-live-p (process-buffer process))
+                      (crdt--message-complete-p))
             (let ((crdt--process process)
                   (message (read (current-buffer)))
                   (string (buffer-substring-no-properties (point-min) (point))))
@@ -2086,14 +2212,13 @@ Handle received STRING from PROCESS."
               (delete-region (point-min) (point))
               (goto-char (point-min))
               (if (or (not (crdt--server-p)) (process-get process 'authenticated))
-                  (let ((crdt--inhibit-update t))
-                    (crdt-process-message message string))
+                  (crdt-process-message message string)
                 (cl-block nil
                   (when (eq (car message) 'hello)
                     (cl-destructuring-bind (protocol-version &optional response) (cdr message)
                       (when (version< protocol-version crdt-protocol-version)
-                        (process-send-string process
-                                             (crdt--format-message `(error nil version ,crdt-protocol-version)))
+                        (crdt--send-string process
+                                           (crdt--format-message `(error nil version ,crdt-protocol-version)))
                         (cl-return))
                       (when (or (not (process-get process 'password)) ; server password is empty
                                 (and response (string-equal response (process-get process 'challenge))))
@@ -2103,16 +2228,13 @@ Handle received STRING from PROCESS."
                   (let ((challenge (crdt--generate-challenge)))
                     (process-put process 'challenge
                                  (gnutls-hash-mac 'SHA1 (substring (process-get process 'password)) challenge))
-                    (process-send-string process (crdt--format-message `(challenge ,challenge))))))))
-        (end-of-file nil)
-        ((crdt-unrecognized-message invalid-read-syntax)
-         ;; ignore `invalid-read-syntax' caused by valid but incomplete message
-         (unless (and (eq (car err) 'invalid-read-syntax) (eobp))
-           (warn "Error when processing message from %s:%s, disconnecting: %s"
-                 (process-contact process :host) (process-contact process :service) err)
-           (if (crdt--server-p)
-               (delete-process process)
-             (crdt--stop-session crdt--session))))))))
+                    (crdt--send-string process (crdt--format-message `(challenge ,challenge))))))))
+        ((crdt-unrecognized-message invalid-read-syntax end-of-file)
+         (warn "Error when processing message from %s:%s, disconnecting: %s"
+               (process-contact process :host) (process-contact process :service) err)
+         (if (crdt--server-p)
+             (delete-process process)
+           (crdt--stop-session crdt--session)))))))
 
 (defun crdt--server-process-sentinel (client _message)
   (let ((crdt--session (process-get client 'crdt-session)))
@@ -2138,7 +2260,8 @@ Handle received STRING from PROCESS."
   (unless (eq (process-status process) 'open)
     (let ((session (process-get process 'crdt-session)))
       (when session
-        (if (and (not (crdt--session-roger-p session))
+        (if (and (memq session crdt--session-list) ; don't downgrade if user disconnects
+                 (not (crdt--session-roger-p session))
                  (process-get process 'crdt--downgrade-continuation))
             ;; This should only happens when we are in the middle of TLS handshake
             (funcall (process-get process 'crdt--downgrade-continuation))
@@ -2147,7 +2270,8 @@ Handle received STRING from PROCESS."
               (process-send-string
                (process-get process 'tuntox-process)
                (crdt--format-message `(leave ,(crdt--session-local-id session))))))
-          (crdt--stop-session session))))))
+          (when (memq session crdt--session-list)
+            (crdt--stop-session session)))))))
 
 ;;; UI commands
 
@@ -2170,14 +2294,14 @@ Handle received STRING from PROCESS."
 
 (defvar crdt-read-settings-map
   (let ((map (make-sparse-keymap)))
-    (define-key map (kbd "<tab>") #'forms-next-field)
+    (define-key map (kbd "TAB") #'forms-next-field)
     (define-key map (kbd "<backtab>") #'forms-prev-field)
     (define-key map "\C-m" #'exit-recursive-edit)
     (define-key map "\C-g" #'abort-recursive-edit)
     (define-key map "\M-n" 'forms-next-record)
     (define-key map "\M-p" 'forms-prev-record)
-    (define-key map (kbd "M->") 'forms-first-record)
-    (define-key map (kbd "M-<") 'forms-last-record)
+    (define-key map (kbd "M-<") 'forms-first-record)
+    (define-key map (kbd "M->") 'forms-last-record)
     (define-key map [remap forms-insert-record] 'ignore)
     ;; (define-key map [remap forms-jump-record] 'ignore)
     (define-key map [remap forms-exit] 'ignore)
@@ -2196,6 +2320,7 @@ a read-only \"--\" value. Returns a list of settings values
 correpsonding to SETTINGS-LIST."
   (with-current-buffer (get-buffer-create buffer-name)
     (let ((enable-local-eval t)
+          (buffer (current-buffer))
           (data-buffer (get-buffer-create (concat " " buffer-name)))
           (default-content-string
            (cl-loop for (_ default) in settings-list
@@ -2242,13 +2367,14 @@ correpsonding to SETTINGS-LIST."
             (let ((debug-on-error nil))
               ;; avoid reaching start/end of history cause recursive edit to abort
               (recursive-edit))
+            ;; make sure we're back to the settings buffer
+            (set-buffer buffer)
             (forms--update)
             (cl-mapcar (lambda (entry data)
                          (funcall (or (caddr entry) #'identity) data))
                        settings-list forms--the-record-list))
-        (kill-buffer (current-buffer))
-        (unless (< (length (window-list)) 2)
-          (delete-window (get-buffer-window (current-buffer))))))))
+        (quit-windows-on buffer)
+        (kill-buffer buffer)))))
 
 (defun crdt--generate-new-name (name names format)
   "Return a string not in NAMES based on NAME and FORMAT."
@@ -2344,14 +2470,15 @@ Create a new one if such a CRDT session doesn't exist."
 (cl-defun crdt-stop-share-buffer (&optional (session crdt--session)
                                  (network-name crdt--buffer-network-name))
   "Stop sharing buffer with NETWORK-NAME in SESSION."
-  (interactive (let ((session (crdt--read-session-maybe 'server)))
+  (interactive (let ((session (or crdt--session (crdt--read-session-maybe 'server))))
                  (list session (crdt--read-buffer-maybe session))))
-  (if session
-      (if (crdt--server-p)
-          (let ((remove-message `(remove ,network-name)))
-            (crdt-process-message-1 remove-message))
-        (message "Only server can stop sharing a buffer."))
-    (message "Not a CRDT shared buffer.")))
+  (unless session
+    (error "Not a CRDT shared buffer"))
+  (with-temp-buffer
+    (setq crdt--session session)
+    (unless (crdt--server-p)
+      (error "Only server can stop sharing a buffer"))
+    (crdt-process-message-1 `(remove ,network-name))))
 
 (defun crdt-generate-certificate (save-path &optional certtool-executable log-file)
   "Generate a self-signed certificate with private key.
@@ -2420,7 +2547,10 @@ Each element should be one of
   These fcaps are made accessible to every user, in every buffer.
 - a list of `crdt-local-fcap's
   These fcaps are made accessible to every user, in every buffer."
-  (let* ((network-process (make-network-process
+  (let* ((tuntox-p (or (eq crdt-use-tuntox t)
+                       (and (eq crdt-use-tuntox 'confirm)
+                            (yes-or-no-p "Start a tuntox proxy for this session? "))))
+         (network-process (make-network-process
                            :name "CRDT Server"
                            :server t
                            :host "0.0.0.0"
@@ -2428,7 +2558,7 @@ Each element should be one of
                            :filter #'crdt--network-filter
                            :filter-multibyte nil
                            :sentinel #'crdt--server-process-sentinel
-                           :coding 'utf-8-unix))
+                           :coding '(binary . utf-8-unix)))
          (new-session
           (crdt--make-session :local-id 0
                               :local-clock 0
@@ -2437,10 +2567,7 @@ Each element should be one of
                               :host "localhost" :service port
                               :urlstr (format "localhost:%s" port)
                               :network-process network-process
-                              :permissions permissions))
-         (tuntox-p (or (eq crdt-use-tuntox t)
-                       (and (eq crdt-use-tuntox 'confirm)
-                            (yes-or-no-p "Start a tuntox proxy for this session? ")))))
+                              :permissions permissions)))
     (process-put network-process 'crdt-session new-session)
     (push new-session crdt--session-list)
     (if tuntox-p ; TODO: factor this out like `crdt-start-stunnel'
@@ -2597,12 +2724,12 @@ Join with DISPLAY-NAME."
                                                :filter #'crdt--network-filter
                                                :filter-multibyte nil
                                                :sentinel #'crdt--client-process-sentinel
-                                               :coding 'utf-8-unix
+                                               :coding '(binary . utf-8-unix)
                                                process-args)))
                   (setf (crdt--session-urlstr new-session) (url-recreate-url url)
                         (crdt--session-network-process new-session) network-process)
                   (process-put network-process 'crdt-session new-session)
-                  (process-send-string
+                  (crdt--send-string
                    network-process
                    (crdt--format-message
                     `(hello ,crdt-protocol-version)))
@@ -2679,10 +2806,6 @@ Join with DISPLAY-NAME."
 
 ;;; overlay tracking
 
-(defvar crdt--inhibit-overlay-advices nil)
-
-(defvar crdt--modifying-overlay-metadata nil)
-
 (defun crdt--enable-overlay-species (species)
   (push species crdt--enabled-overlay-species)
   (when crdt-mode
@@ -2710,20 +2833,26 @@ Join with DISPLAY-NAME."
     ;; should we check if we are in the current buffer?
     (when crdt-mode
       (when crdt--track-overlay-species
-        (crdt--broadcast-maybe
-         (crdt--format-message
-          (crdt--overlay-add-message (crdt--session-local-id crdt--session)
-                                     (crdt--session-local-clock crdt--session)
-                                     crdt--track-overlay-species front-advance rear-advance
-                                     beg end)))
-        (let* ((key (cons (crdt--session-local-id crdt--session)
-                          (crdt--session-local-clock crdt--session)))
-               (meta (crdt--make-overlay-metadata key crdt--track-overlay-species
-                                                  front-advance rear-advance nil)))
-          (puthash key new-overlay crdt--overlay-table)
-          (let ((crdt--inhibit-overlay-advices t)
-                (crdt--modifying-overlay-metadata t))
-            (overlay-put new-overlay 'crdt-meta meta)))
+        (save-restriction
+          (widen)
+          (when (markerp beg)
+            (setq beg (marker-position beg)))
+          (when (markerp end)
+            (setq end (marker-position end)))
+          (crdt--broadcast-maybe
+           (crdt--format-message
+            (crdt--overlay-add-message (crdt--session-local-id crdt--session)
+                                       (crdt--session-local-clock crdt--session)
+                                       crdt--track-overlay-species front-advance rear-advance
+                                       beg end)))
+          (let* ((key (cons (crdt--session-local-id crdt--session)
+                            (crdt--session-local-clock crdt--session)))
+                 (meta (crdt--make-overlay-metadata key crdt--track-overlay-species
+                                                    front-advance rear-advance nil)))
+            (puthash key new-overlay crdt--overlay-table)
+            (let ((crdt--inhibit-overlay-advices t)
+                  (crdt--modifying-overlay-metadata t))
+              (overlay-put new-overlay 'crdt-meta meta))))
         (cl-incf (crdt--session-local-clock crdt--session))))
     new-overlay))
 
@@ -2752,18 +2881,24 @@ Join with DISPLAY-NAME."
     (unless crdt--inhibit-overlay-advices
       (let ((meta (overlay-get ov 'crdt-meta)))
         (when meta ;; to be fixed
-          (let ((key (crdt--overlay-metadata-lamport-timestamp meta))
-                (front-advance (crdt--overlay-metadata-front-advance meta))
-                (rear-advance (crdt--overlay-metadata-rear-advance meta)))
-            (crdt--broadcast-maybe
-             (crdt--format-message
-              `(overlay-move ,crdt--buffer-network-name ,(car key) ,(cdr key)
-                             ,beg ,(if front-advance
-                                       (crdt--get-id beg)
-                                     (crdt--get-id (1- beg)))
-                             ,end ,(if rear-advance
-                                       (crdt--get-id end)
-                                     (crdt--get-id (1- end)))))))))))
+          (save-restriction
+            (widen)
+            (when (markerp beg)
+                     (setq beg (marker-position beg)))
+            (when (markerp end)
+              (setq end (marker-position end)))
+            (let ((key (crdt--overlay-metadata-lamport-timestamp meta))
+                  (front-advance (crdt--overlay-metadata-front-advance meta))
+                  (rear-advance (crdt--overlay-metadata-rear-advance meta)))
+              (crdt--broadcast-maybe
+               (crdt--format-message
+                `(overlay-move ,crdt--buffer-network-name ,(car key) ,(cdr key)
+                               ,beg ,(if front-advance
+                                         (crdt--get-id beg)
+                                       (or (crdt--get-id (1- beg)) ""))
+                               ,end ,(if rear-advance
+                                         (crdt--get-id end)
+                                       (or (crdt--get-id (1- end)) "")))))))))))
   (apply orig-fun ov beg end args))
 
 (define-crdt-message-handler overlay-move
@@ -2889,8 +3024,8 @@ Join with DISPLAY-NAME."
                  (crdt--with-buffer-name-pull ((cadr entry) :sync t)
                    (current-buffer)))
                 (set-window-point (selected-window) (caddr entry)))
-               ((point) (goto-char (apply #'crdt--id-to-pos (cdr entry))))
-               ((mark) (set-mark (apply #'crdt--id-to-pos (cdr entry))))
+               ((point) (goto-char (crdt--find-id (cadr entry) (caddr entry) t)))
+               ((mark) (set-mark (crdt--find-id (cadr entry) (caddr entry) t)))
                ((mark-active transient-mark-mode last-command-event)
                 (push (car entry) vars)
                 (push (crdt--readable-decode (cadr entry)) vals))))
@@ -2917,29 +3052,30 @@ Join with DISPLAY-NAME."
 
 (define-crdt-message-handler fcap
     (fcap-symbol nonce in-states out-states &rest interactive-form)
-  (puthash fcap-symbol
-           (crdt--make-remote-fcap fcap-symbol nonce in-states out-states interactive-form)
-           (crdt--session-remote-fcap-table crdt--session))
-  (when crdt-override-command
-    (advice-add fcap-symbol :around (crdt--make-remote-command-advice fcap-symbol)
-                '((name . crdt-remote-fcap))))
-  (cl-case fcap-symbol
-    ((crdt-get-write-access)
-     (dolist (buffer (hash-table-values (crdt--session-buffer-table crdt--session)))
-       (when buffer
-         (with-current-buffer buffer (read-only-mode -1)))))))
+  (unless (crdt--server-p)              ; server shouldn't receive this
+    (puthash fcap-symbol
+             (crdt--make-remote-fcap fcap-symbol nonce in-states out-states interactive-form)
+             (crdt--session-remote-fcap-table crdt--session))
+    (when crdt-override-command
+      (advice-add fcap-symbol :around (crdt--make-remote-command-advice fcap-symbol)
+                  '((name . crdt-remote-fcap))))
+    (cl-case fcap-symbol
+      ((crdt-get-write-access)
+       (dolist (buffer (hash-table-values (crdt--session-buffer-table crdt--session)))
+         (when buffer
+           (with-current-buffer buffer (read-only-mode -1))))))))
 
 (define-crdt-message-handler funcall
     (user-id logical-clock spawn-user-id
              state-list nonce fcap-symbol &rest args)
-  (let* ((crdt--inhibit-update nil)
-         (crdt--remote-call-spawn-user-id spawn-user-id)
+  (let* ((crdt--remote-call-spawn-user-id spawn-user-id)
          (saved-session crdt--session)
          (return-message
           (condition-case err
               (let ((fcap (gethash fcap-symbol (crdt--session-local-fcap-table crdt--session))))
                 (if fcap
                     (if (string-equal nonce (crdt-local-fcap-nonce fcap))
+                        ;; FIXME: make restriction transparent to remote function?
                         (save-mark-and-excursion
                           (save-window-excursion
                             (let ((bindings (crdt--apply-state-list state-list)))
@@ -2949,25 +3085,29 @@ Join with DISPLAY-NAME."
                       (list nil 'crdt-invalid-fcap fcap-symbol))
                   (list nil 'crdt-invalid-fcap fcap-symbol)))
             ((error quit)
-             (list nil (car err) (crdt--readable-encode (cdr err))))))
+             (cl-list* nil (car err) (crdt--readable-encode (cdr err))))))
          (msg (crdt--format-message
                `(return ,user-id ,logical-clock
                         ,state-list ,@(crdt--readable-encode return-message)))))
     (crdt--log-send-network-traffic msg)
-    (process-send-string crdt--process msg)))
+    (crdt--send-string crdt--process msg)))
 
 (define-crdt-message-handler return (user-id logical-clock state-list success-p &rest return-values)
   (when (eq user-id (crdt--session-local-id crdt--session))
     (puthash logical-clock (cl-list* state-list success-p (crdt--readable-decode return-values))
-             crdt--return-message-table)))
+             (crdt--session-return-message-table crdt--session))))
 
 (cl-defun crdt-remote-apply
     (remote-fcap args &optional (spawn-user-id (crdt--session-local-id crdt--session)))
   "Remote call REMOTE-FCAP with ARGS.
 SPAWN-USER-ID is the user ID where the series of remote calls
 originally started."
-  (let* ((user-id (crdt--session-local-id crdt--session))
-         (logical-clock (crdt--session-local-clock crdt--session))
+  ;; FIXME: make restriction transparent to remote function?
+  (let* ((session crdt--session)
+         (user-id (crdt--session-local-id session))
+         (logical-clock (crdt--session-local-clock session))
+         (process (crdt--session-network-process session))
+         (return-table (crdt--session-return-message-table session))
          (msg (crdt--format-message
                `(funcall ,user-id
                          ,logical-clock ,spawn-user-id
@@ -2976,14 +3116,17 @@ originally started."
                          ,(crdt-remote-fcap-name remote-fcap)
                          ,@(mapcar #'crdt--readable-encode args)))))
     (crdt--log-send-network-traffic msg)
-    (process-send-string (crdt--session-network-process crdt--session) msg)
     (cl-incf (crdt--session-local-clock crdt--session))
-    (while (not (gethash logical-clock crdt--return-message-table))
-      (accept-process-output (crdt--session-network-process crdt--session)))
-    (let ((return-message (gethash logical-clock crdt--return-message-table)))
-      (remhash logical-clock crdt--return-message-table)
+    (crdt--send-string process msg)
+    (crdt--flush-queue process)
+    (while (not (gethash logical-clock return-table))
+      (unless (accept-process-output process)
+        (error "Disconnected while calling %s" (crdt-remote-fcap-name remote-fcap))))
+    (let ((return-message (gethash logical-clock return-table)))
+      (remhash logical-clock return-table)
       (cl-destructuring-bind (state-list success-p &rest return-values) return-message
-        (crdt--apply-state-list state-list)
+        (let ((crdt--session session))
+          (crdt--apply-state-list state-list))
         (if success-p
             (car return-values)
           (signal (car return-values) (cdr return-values)))))))
@@ -3166,7 +3309,7 @@ The result DIFF can be used in (CRDT--NAPPLY-DIFF OLD DIFF) to reproduce NEW."
        (if (symbolp scheme) (symbol-value scheme) scheme)))
 
 (defun crdt-unregister-variable (variable)
-  (delq variable crdt-variables))
+  (setq crdt-variables (delq variable crdt-variables)))
 
 (defun crdt-register-variables (variable-entries)
   (dolist (entry variable-entries)
@@ -3226,7 +3369,7 @@ The result DIFF can be used in (CRDT--NAPPLY-DIFF OLD DIFF) to reproduce NEW."
     (crdt--with-recover
       (crdt--without-pending-input
         (save-excursion
-          (goto-char (crdt--id-to-pos crdt-id position-hint))
+          (goto-char (crdt--find-id crdt-id position-hint t))
           (let ((buffer-process (get-buffer-process (current-buffer))))
             (if buffer-process
                 (progn (set-marker (process-mark buffer-process) (point))
@@ -3240,17 +3383,19 @@ The result DIFF can be used in (CRDT--NAPPLY-DIFF OLD DIFF) to reproduce NEW."
 (cl-defun crdt--send-process-mark-maybe (&optional (lazy t))
   (let ((buffer-process (get-buffer-process (current-buffer))))
     (when buffer-process
-      (let* ((mark (process-mark buffer-process)))
+      (let ((mark (process-mark buffer-process)))
         (when mark
-          (let* ((mark-pos (marker-position mark)))
+          (let ((mark-pos (marker-position mark)))
             (when mark-pos
-              (let* ((current-id (crdt--get-id mark-pos)))
-                (unless (and lazy (string-equal crdt--last-process-mark-id current-id))
-                  (setq crdt--last-process-mark-id current-id)
-                  (crdt--broadcast-maybe
-                   (crdt--format-message
-                    `(process-mark ,crdt--buffer-network-name
-                                   ,current-id ,mark-pos))))))))))))
+              (save-restriction
+                (widen)
+                (let ((current-id (crdt--get-id mark-pos)))
+                  (unless (and lazy (string-equal crdt--last-process-mark-id current-id))
+                    (setq crdt--last-process-mark-id current-id)
+                    (crdt--broadcast-maybe
+                     (crdt--format-message
+                      `(process-mark ,crdt--buffer-network-name
+                                     ,current-id ,mark-pos)))))))))))))
 
 (defun crdt--process-status-advice (orig-func process)
   (if (crdt--pseudo-process-p process)
@@ -3285,9 +3430,9 @@ The result DIFF can be used in (CRDT--NAPPLY-DIFF OLD DIFF) to reproduce NEW."
   (unless (crdt--pseudo-process-p process)
     (funcall orig-func process)))
 
-(defun crdt--set-process-query-on-exit-flag-advice (orig-func process)
+(defun crdt--set-process-query-on-exit-flag-advice (orig-func process flag)
   (unless (crdt--pseudo-process-p process)
-    (funcall orig-func process)))
+    (funcall orig-func process flag)))
 
 (defvar crdt--process-advice-alist
   '((process-send-string . crdt--process-send-string-advice)
@@ -3305,7 +3450,7 @@ The result DIFF can be used in (CRDT--NAPPLY-DIFF OLD DIFF) to reproduce NEW."
     (set-process-sentinel . crdt--set-process-sentinel/filter-advice)
     (set-process-filter . crdt--set-process-sentinel/filter-advice)
     (process-query-on-exit-flag . crdt--process-query-on-exit-flag-advice)
-    (process-set-query-on-exit-flag . crdt--set-process-query-on-exit-flag-advice)))
+    (set-process-query-on-exit-flag . crdt--set-process-query-on-exit-flag-advice)))
 
 (defun crdt--install-process-advices ()
   "Globally enable advices for simulating remote buffer process.
@@ -3458,6 +3603,7 @@ This procedure is non-destructive."
         (funcall orig-func))
     (funcall orig-func)))
 
+(advice-add 'comint-write-input-ring :around #'crdt--comint-write-input-ring-advice)
 (add-hook 'comint-mode-hook #'crdt--comint-mode-hook)
 (add-hook 'crdt-mode-hook #'crdt--comint-mode-hook)
 
@@ -3475,6 +3621,8 @@ This procedure is non-destructive."
 (defun crdt--xref-buffer-mode-hook ()
   (add-to-list 'crdt--enabled-text-properties 'xref-item)
   (add-to-list 'crdt--enabled-text-properties 'xref-group))
+
+(add-hook 'xref--xref-buffer-mode-hook #'crdt--xref-buffer-mode-hook)
 
 (provide 'crdt)
 ;;; crdt.el ends here
